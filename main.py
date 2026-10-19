@@ -49,10 +49,11 @@ def _compatible_filter_hook(name: str):
     return decorator() if callable(decorator) else (lambda func: func)
 
 
+# Plugins_Collection 的静态快照已落后于当前市场；不能把它当作可用的更新源，
+# 否则网络故障会被误报为插件未上架，甚至拿过期版本参与比较。
 MARKET_URLS = (
-    "https://api.soulter.top/astrbot/plugins",
     "https://cloud.astrbot.app/api/v1/market/plugins.json",
-    "https://github.com/AstrBotDevs/AstrBot_Plugins_Collection/raw/refs/heads/main/plugin_cache_original.json",
+    "https://api.soulter.top/astrbot/plugins",
 )
 PLUGIN_NAME = "astrbot_plugin_update_manager"
 MAX_TOTAL_CHANGELOG_CHARS = 6000
@@ -74,7 +75,7 @@ class UpdateCheckResult:
     PLUGIN_NAME,
     "bushikq",
     "一个用于一键更新和管理所有 AstrBot 插件的工具，支持定时检查",
-    "2.8.0",
+    "2.8.1",
 )
 class PluginUpdateManager(Star):
     def __init__(self, context: Context, config: AstrBotConfig):

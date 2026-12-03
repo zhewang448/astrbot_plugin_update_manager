@@ -69,6 +69,7 @@ class MarketMatch:
 
 @dataclass
 class MarketIndex:
+    by_id: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_repo: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_author_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -394,6 +395,7 @@ def build_market_index(market_data: object) -> MarketIndex:
             "_market_id": market_id,
         }
 
+        _append_unique(index.by_id, market_id.casefold(), entry)
         _append_unique(index.by_repo, normalize_repo(entry.get("repo")), entry)
         normalized_name = normalize_name(name)
         normalized_author = normalize_author(author)
@@ -429,11 +431,23 @@ def _resolve_candidates(
 
 
 def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> MarketMatch:
-    repo = normalize_repo(local_plugin.get("repo"))
-    if repo:
-        result = _resolve_candidates(index.by_repo.get(repo, []), "repo")
+    source = local_plugin.get("install_source") or {}
+    repo = normalize_repo(source.get("repo") or local_plugin.get("repo"))
+    market_id = str(source.get("market_plugin_id") or "").strip().casefold()
+    if market_id:
+        candidates = index.by_id.get(market_id, [])
+        result = _resolve_candidates(
+            [
+                entry
+                for entry in candidates
+                if not repo or normalize_repo(entry.get("repo")) == repo
+            ],
+            "install_source",
+        )
         if result:
             return result
+        if candidates:
+            return MarketMatch(status="source_conflict")
 
     author = normalize_author(local_plugin.get("author"))
     name = normalize_name(local_plugin.get("name"))
@@ -443,6 +457,21 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
     elif name:
         aliases.append(f"{PLUGIN_PREFIX}{name}")
 
+    if repo:
+        candidates = index.by_repo.get(repo, [])
+        result = _resolve_candidates(
+            [entry for entry in candidates if normalize_name(entry["name"]) in aliases],
+            "repo",
+        )
+        if result and result.status == "matched":
+            return result
+        result = _resolve_candidates(candidates, "repo")
+        if result:
+            return result
+        return MarketMatch(status="not_found")
+    if market_id:
+        return MarketMatch(status="not_found")
+
     if author:
         author_candidates: list[dict[str, Any]] = []
         for alias in aliases:
@@ -450,6 +479,16 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
                 index.by_author_name.get(f"{author}/{alias}", [])
             )
         result = _resolve_candidates(author_candidates, "author_name")
+        if result:
+            return result
+        owner_matches = [
+            entry
+            for alias in aliases
+            for entry in index.by_name.get(alias, [])
+            if (github := parse_github_repo_url(entry.get("repo")))
+            and normalize_author(github[0]) == author
+        ]
+        result = _resolve_candidates(owner_matches, "repository_owner")
         if result:
             return result
 

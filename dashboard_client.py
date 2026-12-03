@@ -97,6 +97,7 @@ class DashboardClient:
             self.host = "127.0.0.1"
 
         self.restart_url = f"http://{self.host}:{self.port}/api/stat/restart-core"
+        self.installed_plugins_url = f"http://{self.host}:{self.port}/api/plugin/get"
         self.core_update_check_url = f"http://{self.host}:{self.port}/api/update/check"
         self.core_update_url = f"http://{self.host}:{self.port}/api/update/do"
         self.core_update_releases_url = (
@@ -121,6 +122,14 @@ class DashboardClient:
     async def restart(self) -> None:
         """重启 AstrBot 核心。"""
         await self._request("POST", self.restart_url)
+
+    async def get_installed_plugins(self) -> list[dict[str, Any]]:
+        """Read the installed plugin list and its installation sources."""
+        body = await self._request("GET", self.installed_plugins_url)
+        data = body.get("data")
+        if not isinstance(data, list):
+            raise RuntimeError("Dashboard 返回了无效的已安装插件列表。")
+        return [plugin for plugin in data if isinstance(plugin, dict)]
 
     async def check_astrbot_update(
         self, *, include_prerelease: bool = False

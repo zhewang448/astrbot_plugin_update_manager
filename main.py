@@ -14,7 +14,7 @@ from urllib.parse import quote, urlparse
 import aiohttp
 import astrbot.api.message_components as Comp
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from astrbot.api import logger
+from astrbot.api import logger, sp
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.config.astrbot_config import AstrBotConfig
@@ -23,6 +23,7 @@ from astrbot.core.utils.version_comparator import VersionComparator
 from .dashboard_client import DashboardClient
 from .plugin_utils import (
     BoundedCache,
+    CustomSourceBinding,
     apply_github_proxy,
     build_market_index,
     clean_version,
@@ -38,6 +39,7 @@ from .plugin_utils import (
     normalize_weekdays,
     parse_check_times,
     parse_custom_source_bindings,
+    parse_github_repo_url,
     parse_plugin_metadata,
     parse_rate_limit_headers,
     truncate_text,
@@ -49,10 +51,11 @@ def _compatible_filter_hook(name: str):
     return decorator() if callable(decorator) else (lambda func: func)
 
 
+# Plugins_Collection 的静态快照已落后于当前市场；不能把它当作可用的更新源，
+# 否则网络故障会被误报为插件未上架，甚至拿过期版本参与比较。
 MARKET_URLS = (
-    "https://api.soulter.top/astrbot/plugins",
     "https://cloud.astrbot.app/api/v1/market/plugins.json",
-    "https://github.com/AstrBotDevs/AstrBot_Plugins_Collection/raw/refs/heads/main/plugin_cache_original.json",
+    "https://api.soulter.top/astrbot/plugins",
 )
 PLUGIN_NAME = "astrbot_plugin_update_manager"
 MAX_TOTAL_CHANGELOG_CHARS = 6000
@@ -67,14 +70,18 @@ class UpdateCheckResult:
     not_found: list[dict[str, Any]] = field(default_factory=list)
     invalid_versions: list[dict[str, Any]] = field(default_factory=list)
     custom_source_errors: list[dict[str, Any]] = field(default_factory=list)
+    source_errors: list[dict[str, str]] = field(default_factory=list)
+    failed_plugins: list[str] = field(default_factory=list)
+    repair_candidate: dict[str, Any] | None = None
     market_fetch_failed: bool = False
+    installed_list_unavailable: bool = False
 
 
 @register(
     PLUGIN_NAME,
     "bushikq",
     "一个用于一键更新和管理所有 AstrBot 插件的工具，支持定时检查",
-    "2.8.0",
+    "2.8.2",
 )
 class PluginUpdateManager(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -498,6 +505,13 @@ class PluginUpdateManager(Star):
                 label += f" · {author}"
             labels_by_name[name] = label
 
+        manager = getattr(self.context, "_star_manager", None)
+        for directory, record in getattr(manager, "failed_plugin_dict", {}).items():
+            if isinstance(record, dict) and not record.get("reserved"):
+                name = str(record.get("name") or directory).strip()
+                if name:
+                    labels_by_name.setdefault(name, f"{name}（加载失败）")
+
         for name in selected:
             labels_by_name.setdefault(name, f"{name}（当前未加载）")
 
@@ -745,19 +759,15 @@ class PluginUpdateManager(Star):
 
                 notes = self._format_check_notes(check_result)
                 if not check_result.updates:
-                    message = "目前没有发现需要更新的插件。"
+                    message = (
+                        "已完成检查的插件暂无更新。"
+                        if notes
+                        else "目前没有发现需要更新的插件。"
+                    )
                     if notes:
                         message += f"\n\n{notes}"
                     logger.info(message)
                     return message, False
-
-                update_method = self.context._star_manager.update_plugin
-                try:
-                    supports_download_url = "download_url" in inspect.signature(
-                        update_method
-                    ).parameters
-                except (TypeError, ValueError):
-                    supports_download_url = False
 
                 succeeded_plugins: list[str] = []
                 succeeded_update_info: list[dict[str, Any]] = []
@@ -775,25 +785,12 @@ class PluginUpdateManager(Star):
                 for plugin in ordered_updates:
                     plugin_name = plugin["name"]
                     try:
-                        if (
-                            plugin.get("source_type") == "custom"
-                            and not supports_download_url
-                        ):
-                            raise RuntimeError(
-                                "当前 AstrBot 版本不支持按固定下载地址更新自定义源"
-                            )
-                        update_kwargs = {
-                            "plugin_name": plugin_name,
-                            "proxy": self.proxy_address,
-                        }
-                        if supports_download_url and plugin.get("download_url"):
-                            update_kwargs["download_url"] = plugin["download_url"]
-                        await update_method(**update_kwargs)
-                        source_label = (
-                            "自定义源"
-                            if plugin.get("source_type") == "custom"
-                            else "插件市场"
-                        )
+                        await self._apply_plugin_update(plugin)
+                        source_label = {
+                            "custom": "自定义源",
+                            "repository": "原 GitHub 仓库",
+                            "market": "插件市场",
+                        }[plugin["source_type"]]
                         version_change = (
                             f"{plugin_name} ({plugin.get('version') or '?'} -> "
                             f"{plugin.get('online_version') or '?'}, {source_label})"
@@ -853,7 +850,11 @@ class PluginUpdateManager(Star):
 
         notes = self._format_check_notes(check_result)
         if not check_result.updates:
-            message = "目前没有发现需要更新的插件。"
+            message = (
+                "已完成检查的插件暂无更新。"
+                if notes
+                else "目前没有发现需要更新的插件。"
+            )
             if notes:
                 message += f"\n\n{notes}"
             return message
@@ -870,15 +871,25 @@ class PluginUpdateManager(Star):
     @staticmethod
     def _format_check_notes(result: UpdateCheckResult) -> str:
         lines: list[str] = []
+        if result.failed_plugins:
+            lines.append(
+                "加载失败："
+                + ", ".join(result.failed_plugins)
+                + "。可用「修复插件 <插件目录名>」按原来源重新安装。"
+            )
+        if result.installed_list_unavailable:
+            lines.append("无法读取 Dashboard 完整列表，本次仅检查已加载的插件。")
         if result.ambiguous:
             details = "; ".join(
                 f"{item['name']} -> {', '.join(item['candidates'])}"
                 for item in result.ambiguous
             )
-            lines.append(f"同名匹配存在歧义，已安全跳过：{details}")
+            lines.append(
+                f"缺少可区分同名插件的来源，已跳过：{details}。可绑定自定义更新源。"
+            )
         if result.not_found:
             lines.append(
-                "未在插件市场找到："
+                "市场无匹配且无可检查的 GitHub 来源："
                 + ", ".join(item["name"] for item in result.not_found)
             )
         if result.invalid_versions:
@@ -893,8 +904,13 @@ class PluginUpdateManager(Star):
                 for item in result.custom_source_errors
             )
             lines.append(f"自定义更新源检查失败，已跳过：{details}")
+        if result.source_errors:
+            details = "; ".join(
+                f"{item['name']} -> {item['error']}" for item in result.source_errors
+            )
+            lines.append(f"原来源检查失败：{details}")
         if result.market_fetch_failed:
-            lines.append("插件市场请求失败，市场插件本次未检查。")
+            lines.append("至少一个插件市场请求失败，部分来源本次未检查。")
         return "\n".join(lines)
 
     def _get_update_report_fields(self) -> list[str]:
@@ -986,9 +1002,9 @@ class PluginUpdateManager(Star):
 
 
     async def _fetch_online_plugins(
-        self, session: aiohttp.ClientSession
+        self, session: aiohttp.ClientSession, registry_url: str = ""
     ) -> object | None:
-        for url in MARKET_URLS:
+        for url in (registry_url,) if registry_url else MARKET_URLS:
             proxied_url = apply_github_proxy(url, self.proxy_address)
             try:
                 async with session.get(proxied_url) as response:
@@ -1158,145 +1174,274 @@ class PluginUpdateManager(Star):
                 }
             )
 
-    async def get_need_update_plugins_list(self) -> UpdateCheckResult:
-        # 黑白名单转为归一化集合，避免大小写或连字符差异导致静默失效。
+    async def _apply_plugin_update(self, plugin: dict[str, Any]) -> None:
+        """Apply the resolved source through AstrBot's native plugin manager."""
+        update = self.context._star_manager.update_plugin
+        parameters = inspect.signature(update).parameters
+        kwargs = {"plugin_name": plugin["name"], "proxy": self.proxy_address}
+        if plugin.get("failed"):
+            if "failed_dir_name" not in parameters:
+                raise RuntimeError("修复加载失败的插件需要 AstrBot 4.30.2 或更新版本。")
+            kwargs["failed_dir_name"] = plugin["root_dir_name"]
+        repo_url = plugin.get("repository_url", "")
+        if repo_url and "repo_url" in parameters:
+            kwargs["repo_url"] = repo_url
+        download_url = plugin.get("download_url", "")
+        if download_url and "download_url" in parameters:
+            kwargs["download_url"] = apply_github_proxy(
+                download_url, self.proxy_address
+            )
+        elif plugin["source_type"] != "market" or (
+            "repo_url" not in kwargs
+            and normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
+        ):
+            raise RuntimeError("当前 AstrBot 版本无法使用本次确认的插件来源。")
+        await update(**kwargs)
+
+    async def get_need_update_plugins_list(
+        self, *, repair_target: str = ""
+    ) -> UpdateCheckResult:
+        """Check installed plugins or resolve the source of one failed installation.
+
+        Args:
+            repair_target: Name or installation directory selected by an administrator.
+
+        Returns:
+            The version check and any verified source for the selected repair.
+        """
         black_set = {normalize_name(n) for n in self.black_plugin_list if n}
         white_set = {normalize_name(n) for n in self.white_plugin_list if n}
-
-        local_plugins: list[dict[str, Any]] = []
-        for plugin in self.context.get_all_stars():
-            name = str(getattr(plugin, "name", "") or "").strip()
-            if not name or getattr(plugin, "reserved", False):
-                continue
-            if normalize_name(name) in black_set:
-                continue
-            if white_set and normalize_name(name) not in white_set:
-                continue
-            local_plugins.append(
-                {
-                    "name": name,
-                    "display_name": str(
-                        getattr(plugin, "display_name", "") or ""
-                    ).strip(),
-                    "version": str(getattr(plugin, "version", "") or "").strip(),
-                    "author": str(getattr(plugin, "author", "") or "").strip(),
-                    "repo": str(getattr(plugin, "repo", "") or "").strip(),
-                    "root_dir_name": str(
-                        getattr(plugin, "root_dir_name", "") or ""
-                    ).strip(),
-                }
-            )
-
         bindings, claimed_plugins, config_errors = parse_custom_source_bindings(
             self.custom_plugin_sources
         )
-        result = UpdateCheckResult(
-            status="ok", custom_source_errors=list(config_errors)
-        )
-        local_by_name = {plugin["name"]: plugin for plugin in local_plugins}
-        for plugin_name in sorted(claimed_plugins):
-            if plugin_name not in local_by_name:
+        result = UpdateCheckResult(status="ok")
+        fields = ("name", "display_name", "version", "author", "repo", "root_dir_name")
+        try:
+            dashboard = await self._get_dashboard_client()
+            installed = await dashboard.get_installed_plugins()
+        except Exception as exc:
+            logger.warning(
+                f"Could not read Dashboard plugin inventory: {type(exc).__name__}"
+            )
+            result.installed_list_unavailable = True
+            sources = {}
+            try:
+                saved = await sp.global_get("plugin_install_sources", {})
+                if isinstance(saved, dict):
+                    sources = saved
+            except Exception as exc:
+                logger.debug(
+                    f"Could not read persisted plugin sources: {type(exc).__name__}"
+                )
+            installed = [
+                {
+                    **{field: getattr(plugin, field, None) for field in fields},
+                    "reserved": getattr(plugin, "reserved", False),
+                    "install_source": sources.get(
+                        getattr(plugin, "root_dir_name", None)
+                    )
+                    or sources.get(getattr(plugin, "name", None)),
+                }
+                for plugin in self.context.get_all_stars()
+            ]
+        local_plugins: list[dict[str, Any]] = []
+        for plugin in installed:
+            name = str(plugin.get("name") or "").strip()
+            if not name or plugin.get("reserved"):
+                continue
+            if not repair_target and (
+                normalize_name(name) in black_set
+                or (white_set and normalize_name(name) not in white_set)
+            ):
+                continue
+            source = plugin.get("install_source")
+            local_plugins.append(
+                {
+                    **{field: str(plugin.get(field) or "").strip() for field in fields},
+                    "failed": plugin.get("failed") is True,
+                    "install_source": source
+                    if isinstance(source, dict) and not source.get("implicit")
+                    else {},
+                }
+            )
+
+        if repair_target:
+            local_plugins = [
+                plugin
+                for plugin in local_plugins
+                if plugin["root_dir_name"] == repair_target
+            ] or [plugin for plugin in local_plugins if plugin["name"] == repair_target]
+            if len(local_plugins) != 1 or not local_plugins[0]["failed"]:
+                error = (
+                    "标识匹配多个安装，请使用唯一的插件目录名。"
+                    if len(local_plugins) > 1
+                    else (
+                        "Dashboard 未返回加载失败的安装。修复功能需要 AstrBot 4.30.2 或更新版本。"
+                    )
+                )
+                result.source_errors.append({"name": repair_target, "error": error})
+                return result
+            claimed = {local_plugins[0]["name"]}
+            result.custom_source_errors = [
+                error for error in config_errors if error.get("plugin") in claimed
+            ]
+        else:
+            result.custom_source_errors = list(config_errors)
+            checked_names = {plugin["name"] for plugin in local_plugins}
+            for name in sorted(claimed_plugins - checked_names):
                 result.custom_source_errors.append(
-                    {
-                        "plugin": plugin_name,
-                        "error": "绑定的插件当前未加载，已跳过",
-                    }
+                    {"plugin": name, "error": "未找到可检查的安装，已跳过"}
                 )
 
-        market_plugins = [
-            plugin for plugin in local_plugins if plugin["name"] not in claimed_plugins
-        ]
-        market_data: object | None = None
+        registries: dict[str, Any] = {}
+        market_data: dict[str, Any] = {}
+        repository_checks: list[tuple[dict[str, Any], CustomSourceBinding, str]] = []
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            # 并发检查所有自定义源，最多同时发起 5 个请求。
-            if bindings:
-                semaphore = asyncio.Semaphore(5)
-
-                async def _fetch_one(plugin_name: str, binding) -> None:
-                    plugin = local_by_name.get(plugin_name)
-                    if not plugin:
-                        return
-                    async with semaphore:
-                        try:
-                            remote = await self._fetch_custom_source(session, binding)
-                            if normalize_name(remote["name"]) != normalize_name(plugin_name):
-                                raise RuntimeError(
-                                    f"远端插件名 {remote['name']} 与本地插件名不一致"
-                                )
-                            remote_repo = normalize_repo(remote.get("repo"))
-                            if remote_repo and remote_repo != binding.repo_id.lower():
-                                raise RuntimeError(
-                                    f"metadata 中的仓库 {remote['repo']} 与绑定仓库不一致"
-                                )
-                            self._append_version_update(
-                                result,
-                                plugin,
-                                remote["version"],
-                                download_url=remote["download_url"],
-                                source_type="custom",
-                                repository_url=remote["repo_url"],
-                                source_ref=remote["ref"],
-                                commit_sha=remote["commit_sha"],
-                                matched_by="custom_binding",
-                            )
-                        except Exception as exc:
-                            result.custom_source_errors.append(
-                                {"plugin": plugin_name, "error": str(exc)}
-                            )
-                            logger.warning(
-                                f"插件 {plugin_name} 的自定义更新源检查失败，已跳过：{exc}"
-                            )
-
-                await asyncio.gather(
-                    *[_fetch_one(n, b) for n, b in bindings.items()]
-                )
-
-            if market_plugins:
-                market_data = await self._fetch_online_plugins(session)
-                if market_data is None:
-                    result.market_fetch_failed = True
-                else:
-                    market_index = build_market_index(market_data)
-                    for plugin in market_plugins:
-                        match = find_market_entry(plugin, market_index)
-                        if match.status == "ambiguous":
-                            result.ambiguous.append(
-                                {"name": plugin["name"], "candidates": match.candidates}
-                            )
-                            logger.warning(
-                                f"插件 {plugin['name']} 匹配到多个市场条目，已跳过："
-                                f"{match.candidates}"
-                            )
-                            continue
-                        if match.status == "not_found" or not match.entry:
-                            result.not_found.append(plugin)
-                            logger.warning(
-                                f"插件 {plugin['name']} 不在在线插件市场中。"
-                            )
-                            continue
-
-                        online_version = str(
-                            match.entry.get("version") or ""
-                        ).strip()
-                        self._append_version_update(
-                            result,
-                            plugin,
-                            online_version,
-                            download_url=str(
-                                match.entry.get("download_url") or ""
-                            ).strip(),
-                            source_type="market",
-                            repository_url=str(
-                                match.entry.get("repo") or ""
-                            ).strip(),
-                            market_id=match.entry.get("_market_id", ""),
-                            matched_by=match.matched_by,
+            for plugin in local_plugins:
+                name = plugin["name"]
+                if plugin["failed"]:
+                    result.failed_plugins.append(plugin["root_dir_name"] or name)
+                if name in claimed_plugins:
+                    if name in bindings:
+                        repository_checks.append((plugin, bindings[name], "custom"))
+                    continue
+                source = plugin["install_source"]
+                repo = source.get("repo") or plugin["repo"]
+                github = parse_github_repo_url(repo)
+                method = source.get("install_method")
+                if method != "repository":
+                    registry_url = str(source.get("registry_url") or "").strip()
+                    if registry_url not in registries:
+                        data = (
+                            await self._fetch_online_plugins(session, registry_url)
+                            if registry_url
+                            else await self._fetch_online_plugins(session)
                         )
+                        market_data[registry_url] = data
+                        registries[registry_url] = (
+                            build_market_index(data) if data else None
+                        )
+                    index = registries[registry_url]
+                    if index is None:
+                        result.market_fetch_failed = True
+                    match = (
+                        find_market_entry(plugin, index) if index is not None else None
+                    )
+                    if match and match.entry:
+                        if plugin["failed"] and match.matched_by not in {
+                            "install_source",
+                            "repo",
+                        }:
+                            result.source_errors.append(
+                                {
+                                    "name": name,
+                                    "error": "缺少可验证的原安装仓库，请绑定更新源。",
+                                }
+                            )
+                            continue
+                        entry = match.entry
+                        fields_for_update = {
+                            "download_url": str(
+                                entry.get("download_url") or ""
+                            ).strip(),
+                            "source_type": "market",
+                            "repository_url": str(entry.get("repo") or "").strip(),
+                            "market_id": entry["_market_id"],
+                            "matched_by": match.matched_by,
+                        }
+                        online_version = str(entry.get("version") or "").strip()
+                        if repair_target:
+                            result.repair_candidate = {**plugin, **fields_for_update}
+                        self._append_version_update(
+                            result, plugin, online_version, **fields_for_update
+                        )
+                        continue
+                    if match and match.status == "source_conflict":
+                        result.source_errors.append(
+                            {
+                                "name": name,
+                                "error": "市场条目的仓库与安装记录不一致，已跳过。",
+                            }
+                        )
+                        continue
+                    if registry_url or source.get("market_plugin_id"):
+                        result.source_errors.append(
+                            {"name": name, "error": "未能从原市场来源确认条目。"}
+                        )
+                        continue
+                    if match and match.status == "ambiguous" and not github:
+                        result.ambiguous.append(
+                            {"name": name, "candidates": match.candidates}
+                        )
+                        continue
+                    if index is None and not github:
+                        continue
+                if github:
+                    repository_checks.append(
+                        (plugin, CustomSourceBinding(name, *github), "repository")
+                    )
+                else:
+                    result.not_found.append(plugin)
 
-        if result.market_fetch_failed and not bindings:
+            semaphore = asyncio.Semaphore(5)
+
+            async def check_repository(
+                plugin: dict[str, Any], binding: CustomSourceBinding, source_type: str
+            ) -> None:
+                async with semaphore:
+                    try:
+                        remote = await self._fetch_custom_source(session, binding)
+                        if normalize_name(remote["name"]) != normalize_name(
+                            plugin["name"]
+                        ):
+                            raise RuntimeError(
+                                f"远端插件名 {remote['name']} 与本地插件名不一致"
+                            )
+                        remote_repo = normalize_repo(remote.get("repo"))
+                        if remote_repo and remote_repo != binding.repo_id.lower():
+                            raise RuntimeError("远端 metadata 仓库与检查的仓库不一致")
+                        fields_for_update = {
+                            "download_url": remote["download_url"],
+                            "source_type": source_type,
+                            "repository_url": remote["repo_url"],
+                            "source_ref": remote["ref"],
+                            "commit_sha": remote["commit_sha"],
+                            "matched_by": "custom_binding"
+                            if source_type == "custom"
+                            else "repository",
+                        }
+                        if repair_target:
+                            result.repair_candidate = {**plugin, **fields_for_update}
+                        self._append_version_update(
+                            result, plugin, remote["version"], **fields_for_update
+                        )
+                    except Exception as exc:
+                        if source_type == "custom":
+                            result.custom_source_errors.append(
+                                {"plugin": plugin["name"], "error": str(exc)}
+                            )
+                        else:
+                            result.source_errors.append(
+                                {"name": plugin["name"], "error": str(exc)}
+                            )
+
+            await asyncio.gather(
+                *(check_repository(*check) for check in repository_checks)
+            )
+
+        if (
+            result.market_fetch_failed
+            and not repository_checks
+            and not any(index is not None for index in registries.values())
+            and not result.failed_plugins
+        ):
             result.status = "fetch_failed"
-        elif result.market_fetch_failed or result.custom_source_errors:
+        elif (
+            result.market_fetch_failed
+            or result.custom_source_errors
+            or result.source_errors
+        ):
             result.status = "partial"
         self._write_debug_data(local_plugins, market_data, result)
         return result
@@ -1411,6 +1556,7 @@ class PluginUpdateManager(Star):
             "测试插件管理日志：返回最多 5 个本机插件的测试汇报和更新日志；框架更新开启时附加最近一次 AstrBot 发布日志。\n\n"
             "【插件维护】\n"
             "安装插件 <链接>：安装并加载插件。\n"
+            "修复插件 <插件目录名>：按原来源重新安装加载失败的插件。\n"
             "重新安装插件 <插件名> [地址] [--no-proxy]：覆盖重装插件。\n"
             "清除插件数据 <插件名> --confirm：清理插件持久化数据并重载。\n\n"
             "【AstrBot 框架】\n"
@@ -1551,6 +1697,37 @@ class PluginUpdateManager(Star):
                 logger.error(f"安装插件失败：{traceback.format_exc()}")
                 yield event.plain_result(f"插件安装失败：{exc}")
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("修复插件", alias={"repairplugin"})
+    async def repair_plugin_command(self, event: AstrMessageEvent, target: str = ""):
+        """Repair one failed installation from its verified source."""
+        if not target.strip():
+            yield event.plain_result(
+                "用法：修复插件 <插件目录名>。先发送「检查插件更新」查看目录名。"
+            )
+            return
+        if self._update_lock.locked():
+            yield event.plain_result("已有一次插件管理任务正在执行，请稍后再试。")
+            return
+        async with self._update_lock:
+            try:
+                result = await self.get_need_update_plugins_list(
+                    repair_target=target.strip()
+                )
+                if result.repair_candidate is None:
+                    notes = self._format_check_notes(result)
+                    message = (
+                        notes or "未确认修复来源，请检查插件的安装记录或自定义更新源。"
+                    )
+                else:
+                    await self._apply_plugin_update(result.repair_candidate)
+                    message = f"插件 {target} 已按确认的来源重新安装并加载。"
+            except Exception as exc:
+                logger.exception("Failed to repair plugin %s", target)
+                message = f"插件 {target} 修复失败：{exc}"
+        yield event.plain_result(
+            truncate_text(message, MAX_STATUS_MESSAGE_CHARS)
+        ).use_t2i(False)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("重新安装插件", alias={"reinstallplugin", "reinstall"})

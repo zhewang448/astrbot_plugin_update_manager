@@ -7,7 +7,7 @@ from pathlib import Path
 class VersionConsistencyContractTests(unittest.TestCase):
     def test_current_version_is_aligned_across_release_files(self):
         root = Path(__file__).resolve().parents[1]
-        expected = "2.8.0"
+        expected = "2.8.2"
         readme = root.joinpath("README.md").read_text(encoding="utf-8")
         metadata = root.joinpath("metadata.yaml").read_text(encoding="utf-8")
         changelog = root.joinpath("CHANGELOG.md").read_text(encoding="utf-8")

@@ -40,7 +40,7 @@ from .plugin_utils import (
     normalize_weekdays,
     parse_check_times,
     parse_custom_source_bindings,
-    parse_github_repo_url,
+    parse_github_repo_ref,
     parse_plugin_metadata,
     parse_rate_limit_headers,
     truncate_text,
@@ -1316,10 +1316,17 @@ class PluginUpdateManager(Star):
                         repository_checks.append((plugin, bindings[name], "custom"))
                     continue
                 source = plugin["install_source"]
-                repo = source.get("repo") or plugin["repo"]
-                github = parse_github_repo_url(repo)
                 method = source.get("install_method")
-                if method != "repository":
+                recorded_market = method == "market" or (
+                    not method
+                    and (source.get("registry_url") or source.get("market_plugin_id"))
+                )
+                if not repair_target and not recorded_market:
+                    # A repository or URL used for one installation isn't an update binding.
+                    source = {}
+                repo = source.get("repo") or plugin["repo"]
+                github = parse_github_repo_ref(repo)
+                if not (repair_target and method == "repository"):
                     registry_url = str(source.get("registry_url") or "").strip()
                     has_market_source = bool(
                         registry_url or source.get("market_plugin_id")
@@ -1340,7 +1347,9 @@ class PluginUpdateManager(Star):
                     if index is None:
                         result.market_fetch_failed = True
                     match = (
-                        find_market_entry(plugin, index) if index is not None else None
+                        find_market_entry({**plugin, "install_source": source}, index)
+                        if index is not None
+                        else None
                     )
                     if match and match.entry:
                         if plugin["failed"] and match.matched_by not in {

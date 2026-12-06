@@ -205,3 +205,120 @@ class UpdateSourceTests(unittest.IsolatedAsyncioTestCase):
             result = await manager.get_need_update_plugins_list()
         self.assertTrue(result.installed_list_unavailable)
         self.assertEqual(result.updates[0]["repository_url"], ORIGINAL_REPO)
+
+
+class RepositoryInstallSourceTests(unittest.IsolatedAsyncioTestCase):
+    calendar = "astrbot_plugin_ark_calendar"
+    repo = f"https://github.com/zhewang448/{calendar}"
+
+    def make_branch_install(self, *, failed=False, repo=None, source_url=None):
+        return {
+            "name": self.calendar,
+            "root_dir_name": self.calendar,
+            "version": "v1.4.1",
+            "repo": repo if repo is not None else self.repo,
+            "failed": failed,
+            "install_source": {
+                "install_method": "repository",
+                "repo": source_url or f"{self.repo}/tree/test",
+                "download_url": "https://example.com/last-reinstall.zip",
+            },
+        }
+
+    def mock_repository(self, manager, version="v1.4.1"):
+        commit = "a" * 40
+        remote = {
+            "name": self.calendar,
+            "repo": self.repo,
+            "repo_url": self.repo,
+            "version": version,
+            "download_url": f"{self.repo}/archive/{commit}.zip",
+            "ref": "test",
+            "commit_sha": commit,
+        }
+        manager._fetch_custom_source = AsyncMock(return_value=remote)
+        return remote
+
+    async def test_check_uses_market_instead_of_previous_repository_download(self):
+        manager = make_manager(
+            [
+                self.make_branch_install(
+                    source_url="https://github.com/temporary/calendar/tree/test"
+                )
+            ]
+        )
+        market_zip = "https://example.com/published-calendar.zip"
+        manager._fetch_online_plugins.return_value = {
+            f"bushikq/{self.calendar}": {
+                "name": self.calendar,
+                "repo": self.repo,
+                "version": "1.4.2",
+                "download_url": market_zip,
+            }
+        }
+        self.mock_repository(manager)
+
+        result = await manager.get_need_update_plugins_list()
+        self.assertEqual(result.not_found, [])
+        self.assertEqual(result.source_errors, [])
+        self.assertEqual(len(result.updates), 1)
+        self.assertEqual(result.updates[0]["source_type"], "market")
+        self.assertEqual(result.updates[0]["download_url"], market_zip)
+        manager._fetch_custom_source.assert_not_awaited()
+
+    async def test_market_miss_uses_declared_repository_without_reinstall_branch(self):
+        manager = make_manager([self.make_branch_install()])
+        self.mock_repository(manager, version="v1.4.2")["ref"] = "main"
+
+        result = await manager.get_need_update_plugins_list()
+        binding = manager._fetch_custom_source.await_args.args[1]
+        self.assertEqual(binding.repo_url, self.repo)
+        self.assertEqual(binding.branch, "")
+        self.assertEqual(result.updates[0]["source_type"], "repository")
+        self.assertEqual(result.updates[0]["source_ref"], "main")
+
+    async def test_missing_declared_repo_does_not_use_previous_download_as_fallback(
+        self,
+    ):
+        manager = make_manager([self.make_branch_install(repo="")])
+        self.mock_repository(manager)
+
+        result = await manager.get_need_update_plugins_list()
+        self.assertEqual([p["name"] for p in result.not_found], [self.calendar])
+        manager._fetch_custom_source.assert_not_awaited()
+
+    async def test_explicit_custom_source_keeps_its_configured_branch(self):
+        manager = make_manager([self.make_branch_install()])
+        manager.custom_plugin_sources = [
+            {"plugin": self.calendar, "repo": self.repo, "branch": "test"}
+        ]
+        self.mock_repository(manager, version="v1.4.2")
+
+        result = await manager.get_need_update_plugins_list()
+        binding = manager._fetch_custom_source.await_args.args[1]
+        self.assertEqual(binding.branch, "test")
+        self.assertEqual(result.updates[0]["source_type"], "custom")
+        manager._fetch_online_plugins.assert_not_awaited()
+
+    async def test_repair_uses_original_tree_ref_and_commit_download(self):
+        manager = make_manager(
+            [
+                self.make_branch_install(
+                    failed=True,
+                    repo="",
+                    source_url=f"{self.repo}/tree/team%2Ftest",
+                )
+            ]
+        )
+        remote = self.mock_repository(manager)
+        remote["ref"] = "team/test"
+
+        result = await manager.get_need_update_plugins_list(repair_target=self.calendar)
+        binding = manager._fetch_custom_source.await_args.args[1]
+        self.assertEqual(binding.repo_url, self.repo)
+        self.assertEqual(binding.branch, "team/test")
+        self.assertEqual(result.repair_candidate["source_ref"], "team/test")
+        self.assertEqual(
+            result.repair_candidate["download_url"], remote["download_url"]
+        )
+        manager._fetch_online_plugins.assert_not_awaited()

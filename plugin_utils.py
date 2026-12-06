@@ -256,6 +256,25 @@ def parse_github_repo_url(value: object) -> tuple[str, str] | None:
     return _canonical_github_owner(owner), repo
 
 
+def parse_github_repo_ref(value: object) -> tuple[str, str, str] | None:
+    """Parse a GitHub repository URL and an optional tree ref."""
+    raw = str(value or "").strip()
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    parsed = urlparse(raw)
+    parts = parsed.path.strip("/").split("/", 3)
+    if len(parts) == 2:
+        repo = parse_github_repo_url(raw)
+        return (*repo, "") if repo else None
+    if len(parts) != 4 or parts[2] != "tree":
+        return None
+    repo = parse_github_repo_url(parsed._replace(path=f"/{parts[0]}/{parts[1]}").geturl())
+    ref = unquote(parts[3])
+    if not repo or not ref or any(char.isspace() or char == "\x00" for char in ref):
+        return None
+    return (*repo, ref)
+
+
 def parse_custom_source_bindings(
     values: object,
 ) -> tuple[dict[str, CustomSourceBinding], set[str], list[dict[str, str]]]:

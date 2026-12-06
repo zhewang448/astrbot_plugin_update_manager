@@ -140,6 +140,7 @@ class RenamedGitHubOwnerUpdateTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "name": PARSER,
                     "version": "1.6.1",
+                    "repo": OLD_REPO,
                     "install_source": {
                         "install_method": "repository",
                         "repo": OLD_REPO,
@@ -147,6 +148,7 @@ class RenamedGitHubOwnerUpdateTests(unittest.IsolatedAsyncioTestCase):
                 }
             ]
         )
+        manager._fetch_online_plugins.return_value = {FORK_ID: MARKET[FORK_ID]}
         commit = "a" * 40
         manager._fetch_json_cached = AsyncMock(
             side_effect=[{"default_branch": "main"}, {"sha": commit}]
@@ -160,7 +162,6 @@ class RenamedGitHubOwnerUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.updates[0]["download_url"], f"{ORIGINAL_REPO}/archive/{commit}.zip"
         )
-        manager._fetch_online_plugins.assert_not_awaited()
         api_urls = [call.args[1] for call in manager._fetch_json_cached.await_args_list]
         api_repo = f"https://api.github.com/repos/Zhalstar/{PARSER}"
         self.assertEqual(api_urls, [api_repo, f"{api_repo}/commits/main"])

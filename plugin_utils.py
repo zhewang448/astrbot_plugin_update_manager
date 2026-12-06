@@ -381,7 +381,8 @@ def build_market_index(market_data: object) -> MarketIndex:
     index = MarketIndex()
     for fallback_id, raw_entry in _iter_market_entries(market_data):
         market_id = str(
-            raw_entry.get("plugin_id")
+            raw_entry.get("market_plugin_id")
+            or raw_entry.get("plugin_id")
             or raw_entry.get("id")
             or fallback_id
         ).strip()
@@ -400,6 +401,8 @@ def build_market_index(market_data: object) -> MarketIndex:
         normalized_name = normalize_name(name)
         normalized_author = normalize_author(author)
         if normalized_author and normalized_name:
+            # AstrBot also records author/name for markets with legacy keys.
+            _append_unique(index.by_id, f"{author}/{name}".casefold(), entry)
             _append_unique(
                 index.by_author_name,
                 f"{normalized_author}/{normalized_name}",
@@ -457,6 +460,9 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
     elif name:
         aliases.append(f"{PLUGIN_PREFIX}{name}")
 
+    name_candidates = [
+        entry for alias in aliases for entry in index.by_name.get(alias, [])
+    ]
     if repo:
         candidates = index.by_repo.get(repo, [])
         result = _resolve_candidates(
@@ -468,23 +474,30 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
         result = _resolve_candidates(candidates, "repo")
         if result:
             return result
-        return MarketMatch(status="not_found")
-    if market_id:
+    elif author and (not market_id or market_id in aliases):
+        result = _resolve_candidates(
+            [
+                entry
+                for alias in aliases
+                for entry in index.by_author_name.get(f"{author}/{alias}", [])
+            ],
+            "author_name",
+        )
+        if result:
+            return result
+
+    if repo or market_id:
+        # A stale market ID or an old metadata URL can leave homonyms.
+        # Show the candidates without selecting a different repository.
+        result = _resolve_candidates(name_candidates, "name")
+        if result and result.status == "ambiguous":
+            return result
         return MarketMatch(status="not_found")
 
     if author:
-        author_candidates: list[dict[str, Any]] = []
-        for alias in aliases:
-            author_candidates.extend(
-                index.by_author_name.get(f"{author}/{alias}", [])
-            )
-        result = _resolve_candidates(author_candidates, "author_name")
-        if result:
-            return result
         owner_matches = [
             entry
-            for alias in aliases
-            for entry in index.by_name.get(alias, [])
+            for entry in name_candidates
             if (github := parse_github_repo_url(entry.get("repo")))
             and normalize_author(github[0]) == author
         ]
@@ -492,10 +505,7 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
         if result:
             return result
 
-    candidates: list[dict[str, Any]] = []
-    for alias in aliases:
-        candidates.extend(index.by_name.get(alias, []))
-    result = _resolve_candidates(candidates, "name")
+    result = _resolve_candidates(name_candidates, "name")
     if result:
         return result
     return MarketMatch(status="not_found")

@@ -28,6 +28,16 @@ PROXYABLE_GITHUB_HOSTS = frozenset(
     }
 )
 
+# GitHub no longer redirects these legacy account URLs.
+_GITHUB_OWNER_RENAMES = {"zhalslar": "Zhalstar"}
+_GITHUB_OWNER_IN_URL = re.compile(
+    r"(?:(?:(?:^|(?<=/))https?://|^)"
+    r"(?:(?:www\.)?github\.com|codeload\.github\.com|raw\.githubusercontent\.com)/"
+    r"|^(?:ssh://)?git@github\.com[:/])(?P<owner>[A-Za-z0-9-]+)(?=/[^/?#])",
+    re.IGNORECASE,
+)
+
+
 CHANGELOG_FILENAMES = (
     "CHANGELOG.md",
     "changelog.md",
@@ -180,6 +190,20 @@ def normalize_author(value: object) -> str:
     return str(value or "").strip().lower()
 
 
+def _canonical_github_owner(owner: str) -> str:
+    return _GITHUB_OWNER_RENAMES.get(owner.casefold(), owner)
+
+
+def migrate_github_owner_url(value: object) -> str:
+    """Rewrite a renamed GitHub owner in repository and download URLs."""
+    url = str(value or "").strip()
+    match = _GITHUB_OWNER_IN_URL.search(re.split(r"[?#]", url, maxsplit=1)[0])
+    if match is None:
+        return url
+    start, end = match.span("owner")
+    return url[:start] + _canonical_github_owner(url[start:end]) + url[end:]
+
+
 def normalize_repo(value: object) -> str:
     """将 GitHub 仓库及常见代理、分支 URL 统一为 owner/repo。"""
     raw = unquote(str(value or "").strip()).replace("\\", "/")
@@ -193,7 +217,7 @@ def normalize_repo(value: object) -> str:
         flags=re.IGNORECASE,
     )
     if github_match:
-        owner = github_match.group("owner").lower()
+        owner = _canonical_github_owner(github_match.group("owner")).lower()
         repo = re.sub(r"\.git$", "", github_match.group("repo"), flags=re.I)
         return f"{owner}/{repo.lower()}"
 
@@ -229,7 +253,26 @@ def parse_github_repo_url(value: object) -> tuple[str, str] | None:
         return None
     if not github_name.fullmatch(repo):
         return None
-    return owner, repo
+    return _canonical_github_owner(owner), repo
+
+
+def parse_github_repo_ref(value: object) -> tuple[str, str, str] | None:
+    """Parse a GitHub repository URL and an optional tree ref."""
+    raw = str(value or "").strip()
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    parsed = urlparse(raw)
+    parts = parsed.path.strip("/").split("/", 3)
+    if len(parts) == 2:
+        repo = parse_github_repo_url(raw)
+        return (*repo, "") if repo else None
+    if len(parts) != 4 or parts[2] != "tree":
+        return None
+    repo = parse_github_repo_url(parsed._replace(path=f"/{parts[0]}/{parts[1]}").geturl())
+    ref = unquote(parts[3])
+    if not repo or not ref or any(char.isspace() or char == "\x00" for char in ref):
+        return None
+    return (*repo, ref)
 
 
 def parse_custom_source_bindings(
@@ -381,7 +424,8 @@ def build_market_index(market_data: object) -> MarketIndex:
     index = MarketIndex()
     for fallback_id, raw_entry in _iter_market_entries(market_data):
         market_id = str(
-            raw_entry.get("plugin_id")
+            raw_entry.get("market_plugin_id")
+            or raw_entry.get("plugin_id")
             or raw_entry.get("id")
             or fallback_id
         ).strip()
@@ -396,10 +440,20 @@ def build_market_index(market_data: object) -> MarketIndex:
         }
 
         _append_unique(index.by_id, market_id.casefold(), entry)
-        _append_unique(index.by_repo, normalize_repo(entry.get("repo")), entry)
+        repo_url = entry.get("repo")
+        _append_unique(index.by_repo, normalize_repo(repo_url), entry)
+        github_repo = parse_github_repo_url(repo_url)
+        if github_repo:
+            owner = github_repo[0].casefold()
+            for old_owner, new_owner in _GITHUB_OWNER_RENAMES.items():
+                if owner == new_owner.casefold():
+                    _append_unique(index.by_id, f"{old_owner}/{name}".casefold(), entry)
+                    _append_unique(index.by_id, f"{owner}/{name}".casefold(), entry)
         normalized_name = normalize_name(name)
         normalized_author = normalize_author(author)
         if normalized_author and normalized_name:
+            # AstrBot also records author/name for markets with legacy keys.
+            _append_unique(index.by_id, f"{author}/{name}".casefold(), entry)
             _append_unique(
                 index.by_author_name,
                 f"{normalized_author}/{normalized_name}",
@@ -457,6 +511,9 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
     elif name:
         aliases.append(f"{PLUGIN_PREFIX}{name}")
 
+    name_candidates = [
+        entry for alias in aliases for entry in index.by_name.get(alias, [])
+    ]
     if repo:
         candidates = index.by_repo.get(repo, [])
         result = _resolve_candidates(
@@ -468,34 +525,38 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
         result = _resolve_candidates(candidates, "repo")
         if result:
             return result
-        return MarketMatch(status="not_found")
-    if market_id:
+    elif author and (not market_id or market_id in aliases):
+        result = _resolve_candidates(
+            [
+                entry
+                for alias in aliases
+                for entry in index.by_author_name.get(f"{author}/{alias}", [])
+            ],
+            "author_name",
+        )
+        if result:
+            return result
+
+    if repo or market_id:
+        # A stale market ID or an old metadata URL can leave homonyms.
+        # Show the candidates without selecting a different repository.
+        result = _resolve_candidates(name_candidates, "name")
+        if result and result.status == "ambiguous":
+            return result
         return MarketMatch(status="not_found")
 
     if author:
-        author_candidates: list[dict[str, Any]] = []
-        for alias in aliases:
-            author_candidates.extend(
-                index.by_author_name.get(f"{author}/{alias}", [])
-            )
-        result = _resolve_candidates(author_candidates, "author_name")
-        if result:
-            return result
         owner_matches = [
             entry
-            for alias in aliases
-            for entry in index.by_name.get(alias, [])
+            for entry in name_candidates
             if (github := parse_github_repo_url(entry.get("repo")))
-            and normalize_author(github[0]) == author
+            and normalize_author(github[0]) == _canonical_github_owner(author).lower()
         ]
         result = _resolve_candidates(owner_matches, "repository_owner")
         if result:
             return result
 
-    candidates: list[dict[str, Any]] = []
-    for alias in aliases:
-        candidates.extend(index.by_name.get(alias, []))
-    result = _resolve_candidates(candidates, "name")
+    result = _resolve_candidates(name_candidates, "name")
     if result:
         return result
     return MarketMatch(status="not_found")
@@ -681,7 +742,7 @@ def normalize_github_url_to_archive(
     当输入不带分支/tag 时，使用 default_branch（默认 "main"）。
     调用方可先用 GitHub API 查默认分支，传给这个函数。
     """
-    raw = str(url or "").strip()
+    raw = migrate_github_owner_url(url)
     if not raw:
         return None
 

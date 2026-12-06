@@ -33,13 +33,14 @@ from .plugin_utils import (
     find_market_entry,
     format_update_report,
     is_valid_version,
+    migrate_github_owner_url,
     normalize_github_url_to_archive,
     normalize_name,
     normalize_repo,
     normalize_weekdays,
     parse_check_times,
     parse_custom_source_bindings,
-    parse_github_repo_url,
+    parse_github_repo_ref,
     parse_plugin_metadata,
     parse_rate_limit_headers,
     truncate_text,
@@ -62,6 +63,12 @@ MAX_TOTAL_CHANGELOG_CHARS = 6000
 MAX_STATUS_MESSAGE_CHARS = 3000
 
 
+class GitHubRequestError(RuntimeError):
+    def __init__(self, status: int, detail: str = ""):
+        self.status = status
+        super().__init__(detail or f"GitHub 请求失败（HTTP {status}）")
+
+
 @dataclass
 class UpdateCheckResult:
     status: str
@@ -71,6 +78,7 @@ class UpdateCheckResult:
     invalid_versions: list[dict[str, Any]] = field(default_factory=list)
     custom_source_errors: list[dict[str, Any]] = field(default_factory=list)
     source_errors: list[dict[str, str]] = field(default_factory=list)
+    unavailable_repositories: list[str] = field(default_factory=list)
     failed_plugins: list[str] = field(default_factory=list)
     repair_candidate: dict[str, Any] | None = None
     market_fetch_failed: bool = False
@@ -81,7 +89,7 @@ class UpdateCheckResult:
     PLUGIN_NAME,
     "bushikq",
     "一个用于一键更新和管理所有 AstrBot 插件的工具，支持定时检查",
-    "2.8.2",
+    "2.8.4",
 )
 class PluginUpdateManager(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -754,21 +762,12 @@ class PluginUpdateManager(Star):
         async with self._update_lock:
             try:
                 check_result = await self.get_need_update_plugins_list()
-                if check_result.status == "fetch_failed":
-                    return "插件市场请求失败，请检查网络或代理设置后重试。", False
-
-                notes = self._format_check_notes(check_result)
                 if not check_result.updates:
-                    message = (
-                        "已完成检查的插件暂无更新。"
-                        if notes
-                        else "目前没有发现需要更新的插件。"
-                    )
-                    if notes:
-                        message += f"\n\n{notes}"
+                    message = self._format_plugin_check_result(check_result)
                     logger.info(message)
                     return message, False
 
+                notes = self._format_check_notes(check_result)
                 succeeded_plugins: list[str] = []
                 succeeded_update_info: list[dict[str, Any]] = []
                 failed_plugins: list[str] = []
@@ -857,7 +856,7 @@ class PluginUpdateManager(Star):
             )
             if notes:
                 message += f"\n\n{notes}"
-            return message
+            return truncate_text(message, MAX_STATUS_MESSAGE_CHARS)
 
         lines = [
             format_update_report(
@@ -885,12 +884,17 @@ class PluginUpdateManager(Star):
                 for item in result.ambiguous
             )
             lines.append(
-                f"缺少可区分同名插件的来源，已跳过：{details}。可绑定自定义更新源。"
+                f"同名匹配存在歧义，已跳过：{details}。可绑定自定义更新源。"
             )
         if result.not_found:
             lines.append(
                 "市场无匹配且无可检查的 GitHub 来源："
                 + ", ".join(item["name"] for item in result.not_found)
+            )
+        if result.unavailable_repositories:
+            lines.append(
+                "GitHub 原仓库或分支不可访问（404，可能需要权限）："
+                + ", ".join(sorted(result.unavailable_repositories))
             )
         if result.invalid_versions:
             details = "; ".join(
@@ -908,7 +912,7 @@ class PluginUpdateManager(Star):
             details = "; ".join(
                 f"{item['name']} -> {item['error']}" for item in result.source_errors
             )
-            lines.append(f"原来源检查失败：{details}")
+            lines.append(f"无法确认更新来源：{details}")
         if result.market_fetch_failed:
             lines.append("至少一个插件市场请求失败，部分来源本次未检查。")
         return "\n".join(lines)
@@ -1052,9 +1056,7 @@ class PluginUpdateManager(Star):
                 return str(cached["value"])
             if response.status != 200:
                 rate_limit_hint = parse_rate_limit_headers(response.headers)
-                body = (await response.text())[:200].strip()
-                detail = rate_limit_hint if rate_limit_hint else body
-                raise RuntimeError(f"GitHub 请求失败（{response.status}）：{detail}")
+                raise GitHubRequestError(response.status, rate_limit_hint)
             value = await response.text()
             self._http_cache.set(url, {
                 "etag": response.headers.get("ETag", ""),
@@ -1109,13 +1111,17 @@ class PluginUpdateManager(Star):
                     accept="application/vnd.github.raw+json",
                 )
                 metadata = parse_plugin_metadata(metadata_text)
-                break
-            except Exception as exc:
+            except GitHubRequestError as exc:
+                if exc.status != 404:
+                    raise
+            except ValueError as exc:
                 metadata_error = exc
+            else:
+                break
         if not metadata:
-            raise RuntimeError(
-                f"无法读取 metadata.yaml 或 metadata.yml：{metadata_error}"
-            )
+            if metadata_error is not None:
+                raise RuntimeError("原仓库的插件 metadata 无效。") from metadata_error
+            raise RuntimeError("原仓库的目标提交中找不到 metadata.yaml 或 metadata.yml。")
 
         download_url = apply_github_proxy(
             f"https://github.com/{binding.owner}/{binding.repo}/archive/"
@@ -1193,7 +1199,10 @@ class PluginUpdateManager(Star):
             )
         elif plugin["source_type"] != "market" or (
             "repo_url" not in kwargs
-            and normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
+            and (
+                normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
+                or migrate_github_owner_url(plugin.get("repo")) != str(plugin.get("repo") or "").strip()
+            )
         ):
             raise RuntimeError("当前 AstrBot 版本无法使用本次确认的插件来源。")
         await update(**kwargs)
@@ -1307,11 +1316,23 @@ class PluginUpdateManager(Star):
                         repository_checks.append((plugin, bindings[name], "custom"))
                     continue
                 source = plugin["install_source"]
-                repo = source.get("repo") or plugin["repo"]
-                github = parse_github_repo_url(repo)
                 method = source.get("install_method")
-                if method != "repository":
+                recorded_market = method == "market" or (
+                    not method
+                    and (source.get("registry_url") or source.get("market_plugin_id"))
+                )
+                if not repair_target and not recorded_market:
+                    # A repository or URL used for one installation isn't an update binding.
+                    source = {}
+                repo = source.get("repo") or plugin["repo"]
+                github = parse_github_repo_ref(repo)
+                if not (repair_target and method == "repository"):
                     registry_url = str(source.get("registry_url") or "").strip()
+                    has_market_source = bool(
+                        registry_url or source.get("market_plugin_id")
+                    )
+                    if registry_url.rstrip("/") in MARKET_URLS:
+                        registry_url = ""
                     if registry_url not in registries:
                         data = (
                             await self._fetch_online_plugins(session, registry_url)
@@ -1326,7 +1347,9 @@ class PluginUpdateManager(Star):
                     if index is None:
                         result.market_fetch_failed = True
                     match = (
-                        find_market_entry(plugin, index) if index is not None else None
+                        find_market_entry({**plugin, "install_source": source}, index)
+                        if index is not None
+                        else None
                     )
                     if match and match.entry:
                         if plugin["failed"] and match.matched_by not in {
@@ -1342,11 +1365,13 @@ class PluginUpdateManager(Star):
                             continue
                         entry = match.entry
                         fields_for_update = {
-                            "download_url": str(
-                                entry.get("download_url") or ""
-                            ).strip(),
+                            "download_url": migrate_github_owner_url(
+                                entry.get("download_url")
+                            ),
                             "source_type": "market",
-                            "repository_url": str(entry.get("repo") or "").strip(),
+                            "repository_url": migrate_github_owner_url(
+                                entry.get("repo")
+                            ),
                             "market_id": entry["_market_id"],
                             "matched_by": match.matched_by,
                         }
@@ -1365,15 +1390,20 @@ class PluginUpdateManager(Star):
                             }
                         )
                         continue
-                    if registry_url or source.get("market_plugin_id"):
-                        result.source_errors.append(
-                            {"name": name, "error": "未能从原市场来源确认条目。"}
-                        )
-                        continue
-                    if match and match.status == "ambiguous" and not github:
+                    if (
+                        match
+                        and match.status == "ambiguous"
+                        and (has_market_source or not github)
+                    ):
                         result.ambiguous.append(
                             {"name": name, "candidates": match.candidates}
                         )
+                        continue
+                    if has_market_source:
+                        if index is not None:
+                            result.source_errors.append(
+                                {"name": name, "error": "原市场找不到已记录的插件条目。"}
+                            )
                         continue
                     if index is None and not github:
                         continue
@@ -1417,10 +1447,15 @@ class PluginUpdateManager(Star):
                             result, plugin, remote["version"], **fields_for_update
                         )
                     except Exception as exc:
+                        logger.debug(
+                            "检查插件 %s 的 GitHub 来源失败", plugin["name"], exc_info=True
+                        )
                         if source_type == "custom":
                             result.custom_source_errors.append(
                                 {"plugin": plugin["name"], "error": str(exc)}
                             )
+                        elif isinstance(exc, GitHubRequestError) and exc.status == 404:
+                            result.unavailable_repositories.append(plugin["name"])
                         else:
                             result.source_errors.append(
                                 {"name": plugin["name"], "error": str(exc)}
@@ -1441,6 +1476,7 @@ class PluginUpdateManager(Star):
             result.market_fetch_failed
             or result.custom_source_errors
             or result.source_errors
+            or result.unavailable_repositories
         ):
             result.status = "partial"
         self._write_debug_data(local_plugins, market_data, result)
@@ -1660,7 +1696,7 @@ class PluginUpdateManager(Star):
             )
             return
 
-        repo_url = parts[1].strip()
+        repo_url = migrate_github_owner_url(parts[1])
         if any(character.isspace() for character in repo_url):
             yield event.plain_result("插件仓库链接不能包含空白字符。")
             return
@@ -1745,7 +1781,7 @@ class PluginUpdateManager(Star):
             ("http://", "https://", "github.com/", "www.github.com/")
         )
         if link_only:
-            custom_url = arguments[0]
+            custom_url = migrate_github_owner_url(arguments[0])
             use_proxy = not any(argument == "--no-proxy" for argument in arguments[1:])
             manager = getattr(self.context, "_star_manager", None)
             inspect_method = getattr(manager, "inspect_plugin_repository", None)
@@ -1776,7 +1812,7 @@ class PluginUpdateManager(Star):
             parts = message_text.split(maxsplit=3)
             target_name = parts[1].strip() if len(parts) > 1 else ""
             custom_url = (
-                parts[2].strip()
+                migrate_github_owner_url(parts[2])
                 if len(parts) > 2 and not parts[2].startswith("--")
                 else ""
             )
@@ -1830,11 +1866,10 @@ class PluginUpdateManager(Star):
 
         update_method = self.context._star_manager.update_plugin
         try:
-            supports_download_url = "download_url" in inspect.signature(
-                update_method
-            ).parameters
+            update_parameters = inspect.signature(update_method).parameters
         except (TypeError, ValueError):
-            supports_download_url = False
+            update_parameters = {}
+        supports_download_url = "download_url" in update_parameters
 
         download_url = ""
         source_label = "仓库地址"
@@ -1902,7 +1937,9 @@ class PluginUpdateManager(Star):
                         market_index = build_market_index(market_data)
                         match = find_market_entry(local_plugin, market_index)
                         if match.status == "matched" and match.entry:
-                            download_url = str(match.entry.get("download_url") or "").strip()
+                            download_url = migrate_github_owner_url(
+                                match.entry.get("download_url")
+                            )
                             source_label = "插件市场"
 
         # 执行重新安装（覆盖式）
@@ -1922,6 +1959,14 @@ class PluginUpdateManager(Star):
                     "请升级 AstrBot 或使用不带 URL 参数的重新安装命令。"
                 )
                 return
+            else:
+                installed_repo = local_plugin["repo"]
+                repo_url = migrate_github_owner_url(installed_repo)
+                if repo_url != installed_repo:
+                    if "repo_url" not in update_parameters:
+                        yield event.plain_result("当前 AstrBot 版本无法使用改名后的 GitHub 仓库。")
+                        return
+                    update_kwargs["repo_url"] = repo_url
 
             async with self._update_lock:
                 await update_method(**update_kwargs)

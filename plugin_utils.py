@@ -28,6 +28,16 @@ PROXYABLE_GITHUB_HOSTS = frozenset(
     }
 )
 
+# GitHub no longer redirects these legacy account URLs.
+_GITHUB_OWNER_RENAMES = {"zhalslar": "Zhalstar"}
+_GITHUB_OWNER_IN_URL = re.compile(
+    r"(?:(?:(?:^|(?<=/))https?://|^)"
+    r"(?:(?:www\.)?github\.com|codeload\.github\.com|raw\.githubusercontent\.com)/"
+    r"|^(?:ssh://)?git@github\.com[:/])(?P<owner>[A-Za-z0-9-]+)(?=/[^/?#])",
+    re.IGNORECASE,
+)
+
+
 CHANGELOG_FILENAMES = (
     "CHANGELOG.md",
     "changelog.md",
@@ -180,6 +190,20 @@ def normalize_author(value: object) -> str:
     return str(value or "").strip().lower()
 
 
+def _canonical_github_owner(owner: str) -> str:
+    return _GITHUB_OWNER_RENAMES.get(owner.casefold(), owner)
+
+
+def migrate_github_owner_url(value: object) -> str:
+    """Rewrite a renamed GitHub owner in repository and download URLs."""
+    url = str(value or "").strip()
+    match = _GITHUB_OWNER_IN_URL.search(re.split(r"[?#]", url, maxsplit=1)[0])
+    if match is None:
+        return url
+    start, end = match.span("owner")
+    return url[:start] + _canonical_github_owner(url[start:end]) + url[end:]
+
+
 def normalize_repo(value: object) -> str:
     """将 GitHub 仓库及常见代理、分支 URL 统一为 owner/repo。"""
     raw = unquote(str(value or "").strip()).replace("\\", "/")
@@ -193,7 +217,7 @@ def normalize_repo(value: object) -> str:
         flags=re.IGNORECASE,
     )
     if github_match:
-        owner = github_match.group("owner").lower()
+        owner = _canonical_github_owner(github_match.group("owner")).lower()
         repo = re.sub(r"\.git$", "", github_match.group("repo"), flags=re.I)
         return f"{owner}/{repo.lower()}"
 
@@ -229,7 +253,7 @@ def parse_github_repo_url(value: object) -> tuple[str, str] | None:
         return None
     if not github_name.fullmatch(repo):
         return None
-    return owner, repo
+    return _canonical_github_owner(owner), repo
 
 
 def parse_custom_source_bindings(
@@ -397,7 +421,15 @@ def build_market_index(market_data: object) -> MarketIndex:
         }
 
         _append_unique(index.by_id, market_id.casefold(), entry)
-        _append_unique(index.by_repo, normalize_repo(entry.get("repo")), entry)
+        repo_url = entry.get("repo")
+        _append_unique(index.by_repo, normalize_repo(repo_url), entry)
+        github_repo = parse_github_repo_url(repo_url)
+        if github_repo:
+            owner = github_repo[0].casefold()
+            for old_owner, new_owner in _GITHUB_OWNER_RENAMES.items():
+                if owner == new_owner.casefold():
+                    _append_unique(index.by_id, f"{old_owner}/{name}".casefold(), entry)
+                    _append_unique(index.by_id, f"{owner}/{name}".casefold(), entry)
         normalized_name = normalize_name(name)
         normalized_author = normalize_author(author)
         if normalized_author and normalized_name:
@@ -499,7 +531,7 @@ def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> Marke
             entry
             for entry in name_candidates
             if (github := parse_github_repo_url(entry.get("repo")))
-            and normalize_author(github[0]) == author
+            and normalize_author(github[0]) == _canonical_github_owner(author).lower()
         ]
         result = _resolve_candidates(owner_matches, "repository_owner")
         if result:
@@ -691,7 +723,7 @@ def normalize_github_url_to_archive(
     当输入不带分支/tag 时，使用 default_branch（默认 "main"）。
     调用方可先用 GitHub API 查默认分支，传给这个函数。
     """
-    raw = str(url or "").strip()
+    raw = migrate_github_owner_url(url)
     if not raw:
         return None
 

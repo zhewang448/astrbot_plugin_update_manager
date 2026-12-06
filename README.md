@@ -1,4 +1,4 @@
-# AstrBot 插件更新管理器 v2.8.2
+# AstrBot 插件更新管理器 v2.8.3
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
 
@@ -259,5 +259,5 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 
 ## 致谢
 
-重启功能参考并移植自 [Zhalslar](https://github.com/Zhalslar) 的
-[`astrbot_plugin_restart`](https://github.com/Zhalslar/astrbot_plugin_restart) 项目。感谢原作者的开源贡献。
+重启功能参考并移植自 [Zhalstar](https://github.com/Zhalstar) 的
+[`astrbot_plugin_restart`](https://github.com/Zhalstar/astrbot_plugin_restart) 项目。感谢原作者的开源贡献。

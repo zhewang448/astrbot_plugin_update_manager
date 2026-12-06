@@ -33,6 +33,7 @@ from .plugin_utils import (
     find_market_entry,
     format_update_report,
     is_valid_version,
+    migrate_github_owner_url,
     normalize_github_url_to_archive,
     normalize_name,
     normalize_repo,
@@ -88,7 +89,7 @@ class UpdateCheckResult:
     PLUGIN_NAME,
     "bushikq",
     "一个用于一键更新和管理所有 AstrBot 插件的工具，支持定时检查",
-    "2.8.2",
+    "2.8.3",
 )
 class PluginUpdateManager(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1198,7 +1199,10 @@ class PluginUpdateManager(Star):
             )
         elif plugin["source_type"] != "market" or (
             "repo_url" not in kwargs
-            and normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
+            and (
+                normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
+                or migrate_github_owner_url(plugin.get("repo")) != str(plugin.get("repo") or "").strip()
+            )
         ):
             raise RuntimeError("当前 AstrBot 版本无法使用本次确认的插件来源。")
         await update(**kwargs)
@@ -1352,11 +1356,13 @@ class PluginUpdateManager(Star):
                             continue
                         entry = match.entry
                         fields_for_update = {
-                            "download_url": str(
-                                entry.get("download_url") or ""
-                            ).strip(),
+                            "download_url": migrate_github_owner_url(
+                                entry.get("download_url")
+                            ),
                             "source_type": "market",
-                            "repository_url": str(entry.get("repo") or "").strip(),
+                            "repository_url": migrate_github_owner_url(
+                                entry.get("repo")
+                            ),
                             "market_id": entry["_market_id"],
                             "matched_by": match.matched_by,
                         }
@@ -1681,7 +1687,7 @@ class PluginUpdateManager(Star):
             )
             return
 
-        repo_url = parts[1].strip()
+        repo_url = migrate_github_owner_url(parts[1])
         if any(character.isspace() for character in repo_url):
             yield event.plain_result("插件仓库链接不能包含空白字符。")
             return
@@ -1766,7 +1772,7 @@ class PluginUpdateManager(Star):
             ("http://", "https://", "github.com/", "www.github.com/")
         )
         if link_only:
-            custom_url = arguments[0]
+            custom_url = migrate_github_owner_url(arguments[0])
             use_proxy = not any(argument == "--no-proxy" for argument in arguments[1:])
             manager = getattr(self.context, "_star_manager", None)
             inspect_method = getattr(manager, "inspect_plugin_repository", None)
@@ -1797,7 +1803,7 @@ class PluginUpdateManager(Star):
             parts = message_text.split(maxsplit=3)
             target_name = parts[1].strip() if len(parts) > 1 else ""
             custom_url = (
-                parts[2].strip()
+                migrate_github_owner_url(parts[2])
                 if len(parts) > 2 and not parts[2].startswith("--")
                 else ""
             )
@@ -1851,11 +1857,10 @@ class PluginUpdateManager(Star):
 
         update_method = self.context._star_manager.update_plugin
         try:
-            supports_download_url = "download_url" in inspect.signature(
-                update_method
-            ).parameters
+            update_parameters = inspect.signature(update_method).parameters
         except (TypeError, ValueError):
-            supports_download_url = False
+            update_parameters = {}
+        supports_download_url = "download_url" in update_parameters
 
         download_url = ""
         source_label = "仓库地址"
@@ -1923,7 +1928,9 @@ class PluginUpdateManager(Star):
                         market_index = build_market_index(market_data)
                         match = find_market_entry(local_plugin, market_index)
                         if match.status == "matched" and match.entry:
-                            download_url = str(match.entry.get("download_url") or "").strip()
+                            download_url = migrate_github_owner_url(
+                                match.entry.get("download_url")
+                            )
                             source_label = "插件市场"
 
         # 执行重新安装（覆盖式）
@@ -1943,6 +1950,14 @@ class PluginUpdateManager(Star):
                     "请升级 AstrBot 或使用不带 URL 参数的重新安装命令。"
                 )
                 return
+            else:
+                installed_repo = local_plugin["repo"]
+                repo_url = migrate_github_owner_url(installed_repo)
+                if repo_url != installed_repo:
+                    if "repo_url" not in update_parameters:
+                        yield event.plain_result("当前 AstrBot 版本无法使用改名后的 GitHub 仓库。")
+                        return
+                    update_kwargs["repo_url"] = repo_url
 
             async with self._update_lock:
                 await update_method(**update_kwargs)

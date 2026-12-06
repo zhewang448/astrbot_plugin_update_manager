@@ -27,7 +27,6 @@ class UpdateReportRegressionTests(unittest.IsolatedAsyncioTestCase):
             (ROLLCALL, ROLLCALL_REPO),
             (box, f"https://github.com/local/{box}"),
             (video, f"https://github.com/old-owner/{video}"),
-            (portrayal, f"https://github.com/Zhalslar/{portrayal}"),
         ]
         manager = make_manager(
             [
@@ -47,6 +46,11 @@ class UpdateReportRegressionTests(unittest.IsolatedAsyncioTestCase):
                         "market_plugin_id": restart,
                         "registry_url": main.MARKET_URLS[1],
                     },
+                },
+                {
+                    "name": portrayal,
+                    "version": "1.0.0",
+                    "repo": f"https://github.com/Zhalslar/{portrayal}",
                 },
                 *[
                     {"name": name, "version": "1.0.0", "repo": repo}
@@ -80,7 +84,9 @@ class UpdateReportRegressionTests(unittest.IsolatedAsyncioTestCase):
         manager._get_update_report_fields = lambda: ["plugin_id", "version"]
 
         result = await manager.get_need_update_plugins_list()
-        self.assertEqual({item["name"] for item in result.updates}, {calendar, restart})
+        self.assertEqual(
+            {item["name"] for item in result.updates}, {calendar, restart, portrayal}
+        )
         self.assertEqual([item["name"] for item in result.ambiguous], [PARSER])
         self.assertCountEqual(
             result.unavailable_repositories, [name for name, _ in missing]

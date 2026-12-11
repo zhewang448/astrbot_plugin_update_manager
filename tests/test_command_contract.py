@@ -7,7 +7,7 @@ from pathlib import Path
 class VersionConsistencyContractTests(unittest.TestCase):
     def test_current_version_is_aligned_across_release_files(self):
         root = Path(__file__).resolve().parents[1]
-        expected = "2.8.4"
+        expected = "3.0.0"
         readme = root.joinpath("README.md").read_text(encoding="utf-8")
         metadata = root.joinpath("metadata.yaml").read_text(encoding="utf-8")
         changelog = root.joinpath("CHANGELOG.md").read_text(encoding="utf-8")
@@ -33,7 +33,7 @@ class PluginMaintenanceDocumentationContractTests(unittest.TestCase):
         )
         maintenance_start = readme.index("| **插件维护** |")
         framework_start = readme.index("| **AstrBot 框架** |")
-        reinstall_form = "`重新安装插件<仓库链接> [--no-proxy]`"
+        reinstall_form = "`重新安装插件 <仓库链接> [--no-proxy]`"
         self.assertGreaterEqual(readme.index(reinstall_form), maintenance_start)
         self.assertLess(readme.index(reinstall_form), framework_start)
 
@@ -101,7 +101,7 @@ class ScheduledPluginUpdateModeContractTests(unittest.TestCase):
     def test_disabled_mode_checks_and_notifies_without_updating_or_restarting(self):
         source = ast.unparse(self.scheduled_check)
         self.assertIn("if self.plugin_auto_update", source)
-        self.assertIn("await self._check_and_perform_updates()", source)
+        self.assertIn("await self._check_and_perform_updates(scheduled=True)", source)
         self.assertIn("await self.get_need_update_plugins_list()", source)
         self.assertIn("self._format_plugin_check_result(check_result)", source)
         self.assertIn("need_to_restart = False", source)
@@ -184,7 +184,7 @@ class ReinstallInlineRepositoryCommandContractTests(unittest.TestCase):
     def test_inline_repository_url_reads_remote_metadata_name(self):
         source = ast.unparse(self.command)
         self.assertIn("link_only", source)
-        self.assertIn("inspect_plugin_repository", source)
+        self.assertIn("await self._download_archive(", source)
         self.assertIn("remote_plugin.get('name')", source)
 
 

@@ -90,22 +90,54 @@ class DashboardClient:
         self.context = context
 
         dbc = context.get_config().get("dashboard", {})
-        self.host = dbc.get("host", "127.0.0.1")
-        port_value = os.environ.get("DASHBOARD_PORT") or dbc.get("port", 6185)
+        self.host = (
+            str(
+                os.environ.get("DASHBOARD_HOST")
+                or os.environ.get("ASTRBOT_DASHBOARD_HOST")
+                or dbc.get("host")
+                or "127.0.0.1"
+            )
+            .strip()
+            .strip("[]")
+        )
+        if any(c in self.host for c in "/\\?#@") or any(c.isspace() for c in self.host):
+            raise ValueError("Dashboard 主机格式无效")
+        port_value = (
+            os.environ.get("DASHBOARD_PORT")
+            or os.environ.get("ASTRBOT_DASHBOARD_PORT")
+            or dbc.get("port", 6185)
+        )
         self.port = int(port_value)
         if self.host == "0.0.0.0":
             self.host = "127.0.0.1"
 
-        self.restart_url = f"http://{self.host}:{self.port}/api/stat/restart-core"
-        self.installed_plugins_url = f"http://{self.host}:{self.port}/api/plugin/get"
-        self.core_update_check_url = f"http://{self.host}:{self.port}/api/update/check"
-        self.core_update_url = f"http://{self.host}:{self.port}/api/update/do"
-        self.core_update_releases_url = (
-            f"http://{self.host}:{self.port}/api/update/releases"
+        if self.host == "::":
+            self.host = "::1"
+        if ":" in self.host:
+            self.host = f"[{self.host}]"
+        ssl = dbc.get("ssl")
+        enabled = isinstance(ssl, dict) and ssl.get("enable")
+        override = (
+            (
+                os.environ.get("DASHBOARD_SSL_ENABLE")
+                or os.environ.get("ASTRBOT_DASHBOARD_SSL_ENABLE")
+                or ""
+            )
+            .strip()
+            .lower()
         )
-        self.core_update_progress_url = (
-            f"http://{self.host}:{self.port}/api/update/progress"
-        )
+        if override in {"true", "1", "on", "yes"}:
+            enabled = True
+        elif override in {"false", "0", "off", "no"}:
+            enabled = False
+        scheme = "https" if enabled else "http"
+        base = f"{scheme}://{self.host}:{self.port}"
+        self.restart_url = f"{base}/api/stat/restart-core"
+        self.installed_plugins_url = f"{base}/api/plugin/get"
+        self.core_update_check_url = f"{base}/api/update/check"
+        self.core_update_url = f"{base}/api/update/do"
+        self.core_update_releases_url = f"{base}/api/update/releases"
+        self.core_update_progress_url = f"{base}/api/update/progress"
         self._session: aiohttp.ClientSession | None = None
 
     async def initialize(self):
@@ -168,7 +200,11 @@ class DashboardClient:
         body = await self._request(
             "POST",
             self.core_update_url,
-            json={"version": version or "latest", "proxy": proxy or None, "reboot": reboot},
+            json={
+                "version": version or "latest",
+                "proxy": proxy or None,
+                "reboot": reboot,
+            },
         )
         data = body.get("data")
         progress_id = data.get("id") if isinstance(data, dict) else None
@@ -244,7 +280,7 @@ class DashboardClient:
             method, url, headers=headers, json=json, **kwargs
         ) as resp:
             if resp.status != 200:
-                raise RuntimeError(f"请求失败 [{resp.status}]: {await resp.text()}")
+                raise RuntimeError(f"Dashboard 请求失败 HTTP {resp.status}")
 
             body = await resp.json(content_type=None)
             if not isinstance(body, dict):

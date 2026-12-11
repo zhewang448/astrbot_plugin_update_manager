@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>插件更新管理</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>插件更新管理</h1>
+          <p id="stamp">读取本机安装记录…</p>
+        </div>
+        <div class="actions">
+          <button data-act="reload">刷新</button
+          ><button data-act="check" class="primary">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              aria-hidden="true"
+            >
+              <path d="M21 11a9 9 0 1 0-3 8M21 4v7h-7M8 12l3 3 5-6" /></svg
+            >检查更新
+          </button>
+        </div>
+      </header>
+      <nav aria-label="管理功能">
+        <button data-view="home">已安装</button
+        ><button data-view="backups">备份与回滚</button
+        ><button data-view="locks">版本锁定</button
+        ><button data-view="history">操作记录</button>
+      </nav>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="content"></section>
+    </main>
+    <dialog id="dialog">
+      <h2></h2>
+      <div id="details"></div>
+      <form method="dialog" class="actions">
+        <button id="cancel" value="cancel" autofocus>取消</button
+        ><button class="primary" value="ok" id="confirm">确认</button>
+      </form>
+    </dialog>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

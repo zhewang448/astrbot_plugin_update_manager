@@ -1,0 +1,82 @@
+"""Exercise dashboard pages with an isolated SDK and no network requests."""
+
+import sys
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+REPO = Path(__file__).resolve().parents[1]
+BRIDGE = r"""
+const state={plan_id:'current',items:[
+['明日方舟角色语音','mrfz','3.8.3','4.0.0','release'],
+['罗德岛行动终端','ark_calendar','1.4.1','2.0.0','repository'],
+['插件更新管理器','update_manager','3.0.0','3.0.0','market'],
+['定时提醒','reminder','1.9.1','2.0.0','repository','需要更高版本的 AstrBot'],
+['图片工具箱','toolbox','1.7.1','1.7.1','market'],
+['音乐点播','music','2.1.0','2.1.0','custom']
+].map(([label,key,version,online,source,blocked])=>({name:"astrbot_plugin_"+key,repository:"astrbot/astrbot_plugin_"+key,ref:source==="release"?"v"+online:"main",sha:"f29c451",label,version,online,source,blocked,available:!blocked&&online!==version})),
+last_check:"2026-12-12T12:22:05",maintenance_window:"02:00 – 04:00",locks:{astrbot_plugin_toolbox:"1.7.1"},history:[{name:"语音",action:"update",time:"2026-12-12T12:23:11",ok:false,message:"同步失败"}],backups:[{name:"astrbot_plugin_mrfz",version:"3.8.3",id:"abc",size:98025}]};
+window.AstrBotPluginPage={ready:async()=>{},apiGet:async()=>state,apiPost:async(path,body)=>{window.body=body;return {state,message:"已完成",local:"示例",remote:"示例"}}};
+"""
+OUTPUT = Path(sys.argv[1])
+OUTPUT.mkdir(exist_ok=True, parents=True)
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch()
+    for style in ("maintenance",):
+        for width in (1440, 390):
+            page = browser.new_page(
+                viewport={"width": width, "height": 950},
+                reduced_motion="reduce" if width == 390 else "no-preference",
+            )
+            page.set_default_timeout(5000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.add_init_script(BRIDGE)
+            page.route(
+                "**/*",
+                lambda route: route.fulfill(
+                    path=REPO / "pages" / route.request.url.split("test.local/")[-1]
+                ),
+            )
+            page.goto(f"https://test.local/{style}/index.html")
+            click = page.locator
+
+            def capture(name):
+                """Record layout once entry animations have settled.
+
+                Args:
+                    name: Output screenshot stem.
+                """
+                page.wait_for_timeout(580)
+                assert not errors, errors
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth<=innerWidth"
+                ), (name, width)
+                page.screenshot(
+                    path=OUTPUT / f"{style.split('/')[-1]}-{width}-{name}.png"
+                )
+
+            click("#query").wait_for()
+            capture("home")
+            click("#all").check()
+            click("#apply").click()
+            click("#confirm").click()
+            page.wait_for_function(
+                "window.body?.plan_id==='current'&&window.body.selected.length===2"
+            )
+            click("#query").fill("mrfz")
+            assert click("#rows .plugin").count() == 1
+            click("[data-act=changelog]").click()
+            click("#cancel").click()
+            click("[data-view=backups]").click()
+            click("[data-act=rollback]").click()
+            click("#cancel").click()
+            page.wait_for_function("window.body?.action==='changelog'")
+            for name in ("locks", "history", "home"):
+                click(f"[data-view={name}]").click()
+            click("[data-act=check]").click()
+            page.wait_for_function("window.body?.action==='check'")
+            assert not errors, errors
+            print(style, width, "passed")
+            page.close()
+    browser.close()

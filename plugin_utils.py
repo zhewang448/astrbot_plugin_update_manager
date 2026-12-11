@@ -91,6 +91,7 @@ class CustomSourceBinding:
     owner: str
     repo: str
     branch: str = ""
+    channel: str = "branch"
 
     @property
     def repo_url(self) -> str:
@@ -122,7 +123,7 @@ def apply_github_proxy(url: str, proxy: str) -> str:
     proxy_parsed = urlparse(prefix if "://" in prefix else f"https://{prefix}")
     if proxy_parsed.netloc.lower().removeprefix("www.") in PROXYABLE_GITHUB_HOSTS:
         return target
-    if not proxy_parsed.scheme:
+    if "://" not in prefix:
         prefix = f"https://{prefix}"
 
     return f"{prefix}/{target}"
@@ -159,9 +160,7 @@ def normalize_name(value: object) -> str:
     return str(value or "").strip().lower().replace("-", "_")
 
 
-def format_update_report(
-    updates: list[dict[str, Any]], selected_fields: object
-) -> str:
+def format_update_report(updates: list[dict[str, Any]], selected_fields: object) -> str:
     """按固定字段顺序生成发现插件更新的汇报文本。"""
     selected = {
         str(value).strip()
@@ -268,7 +267,9 @@ def parse_github_repo_ref(value: object) -> tuple[str, str, str] | None:
         return (*repo, "") if repo else None
     if len(parts) != 4 or parts[2] != "tree":
         return None
-    repo = parse_github_repo_url(parsed._replace(path=f"/{parts[0]}/{parts[1]}").geturl())
+    repo = parse_github_repo_url(
+        parsed._replace(path=f"/{parts[0]}/{parts[1]}").geturl()
+    )
     ref = unquote(parts[3])
     if not repo or not ref or any(char.isspace() or char == "\x00" for char in ref):
         return None
@@ -322,6 +323,14 @@ def parse_custom_source_bindings(
             errors.append({"plugin": plugin, "error": "同一个插件只能绑定一个自定义源"})
             continue
 
+        channel = str(item.get("channel") or "branch").strip()
+        if channel not in {"branch", "test", "release"}:
+            errors.append({"plugin": plugin, "error": "未知更新通道"})
+            continue
+        if channel == "test":
+            branch = "test"
+        elif channel == "release":
+            branch = ""
         parsed_repo = parse_github_repo_url(repo_url)
         if not parsed_repo:
             errors.append(
@@ -341,6 +350,7 @@ def parse_custom_source_bindings(
             owner=owner,
             repo=repo,
             branch=branch,
+            channel=channel,
         )
 
     return bindings, claimed_plugins, errors
@@ -365,7 +375,13 @@ def parse_plugin_metadata(value: object) -> dict[str, str]:
         raise ValueError("metadata 缺少有效的字符串字段 version")
 
     optional_fields: dict[str, str] = {}
-    for field_name in ("author", "repo"):
+    for field_name in (
+        "author",
+        "repo",
+        "astrbot_version",
+        "python_version",
+        "requires_python",
+    ):
         field_value = data.get(field_name)
         if field_value is None:
             optional_fields[field_name] = ""
@@ -431,7 +447,9 @@ def build_market_index(market_data: object) -> MarketIndex:
         ).strip()
         key_author, _, key_name = market_id.partition("/")
         name = str(raw_entry.get("name") or key_name or fallback_id).strip()
-        author = str(raw_entry.get("author") or (key_author if key_name else "")).strip()
+        author = str(
+            raw_entry.get("author") or (key_author if key_name else "")
+        ).strip()
         entry = {
             **raw_entry,
             "name": name,
@@ -763,22 +781,42 @@ def normalize_github_url_to_archive(
     # 去掉 .git 后缀
     repo = re.sub(r"\.git$", "", repo, flags=re.IGNORECASE)
 
-    # 已经是 archive 地址？直接返回
-    if len(parts) >= 3 and parts[2] == "archive":
-        return (owner, repo, raw)
+    if not parse_github_repo_url(f"https://github.com/{owner}/{repo}"):
+        raise ValueError("GitHub 仓库地址无效")
+    # Preserve signed links and the exact asset selected by the administrator.
+    if (len(parts) >= 4 and parts[2] == "archive") or (
+        len(parts) >= 6 and parts[2:4] == ["releases", "download"]
+    ):
+        if not parsed.path.lower().endswith(".zip"):
+            raise ValueError("请指定 ZIP 格式的插件安装包")
+        return owner, repo, raw
 
-    # 提取分支/tag/commit
-    ref = default_branch
-    if len(parts) >= 4:
-        segment_type = parts[2]  # tree / blob / commit / releases / ...
-        if segment_type in ("tree", "blob", "commit"):
-            ref = "/".join(parts[3:])  # 支持分支名里有斜杠
-        elif segment_type == "releases" and len(parts) >= 5 and parts[3] == "tag":
-            ref = f"refs/tags/{parts[4]}"
-
-    # 构造归档下载地址
-    archive_url = f"https://github.com/{owner}/{repo}/archive/{quote(ref, safe='')}.zip"
-    return (owner, repo, archive_url)
+    if len(parts) == 2:
+        ref = default_branch
+    elif len(parts) >= 4 and parts[2] == "tree":
+        ref = unquote("/".join(parts[3:]))
+    elif (
+        len(parts) == 4
+        and parts[2] == "commit"
+        and re.fullmatch(r"[a-fA-F0-9]{7,40}", parts[3])
+    ):
+        ref = parts[3]
+    elif len(parts) >= 5 and parts[2:4] == ["releases", "tag"]:
+        ref = "refs/tags/" + unquote("/".join(parts[4:]))
+    else:
+        raise ValueError(
+            "无法识别 GitHub 链接，请提供仓库、分支、提交、发行标签或 ZIP 地址"
+        )
+    if (
+        not ref
+        or any(c.isspace() for c in ref)
+        or any(k in {"", ".", ".."} for k in ref.split("/"))
+    ):
+        raise ValueError("GitHub 分支、提交或标签无效")
+    archive_url = (
+        f"https://github.com/{owner}/{repo}/archive/{quote(ref, safe='/')}.zip"
+    )
+    return owner, repo, archive_url
 
 
 def parse_check_times(values: object) -> tuple[list[str], list[str]]:
@@ -807,5 +845,7 @@ def normalize_weekdays(values: object) -> tuple[list[str], list[str]]:
 
     selected = {str(value or "").strip().lower() for value in values}
     valid = [day for day in WEEKDAY_ORDER if day in selected]
-    invalid = sorted(value for value in selected if value and value not in WEEKDAY_ORDER)
+    invalid = sorted(
+        value for value in selected if value and value not in WEEKDAY_ORDER
+    )
     return valid, invalid

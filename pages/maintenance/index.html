@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>插件更新管理</title>
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./theme.css" />
   </head>
   <body>
     <main>
@@ -14,7 +15,19 @@
           <p id="stamp">读取本机安装记录…</p>
         </div>
         <div class="actions">
-          <button data-act="reload">刷新</button
+          <div id="appearance"></div>
+          <button data-act="reload" title="刷新列表" aria-label="刷新列表">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 10a8 8 0 1 0-2.3 7.7M20 4v6h-6" />
+            </svg></button
           ><button data-act="check" class="primary">
             <svg
               viewBox="0 0 24 24"
@@ -23,7 +36,9 @@
               stroke-width="1.8"
               aria-hidden="true"
             >
-              <path d="M21 11a9 9 0 1 0-3 8M21 4v7h-7M8 12l3 3 5-6" /></svg
+              <path
+                d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 1 1 1h14q1 0 1-1v-4"
+              /></svg
             >检查更新
           </button>
         </div>
@@ -45,6 +60,7 @@
         ><button class="primary" value="ok" id="confirm">确认</button>
       </form>
     </dialog>
+    <script type="module" src="./theme.js"></script>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

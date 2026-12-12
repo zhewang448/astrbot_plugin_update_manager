@@ -343,6 +343,8 @@ def page(manager):
     ] == [
         ("/astrbot_plugin_update_manager/page/overview", ["GET"]),
         ("/astrbot_plugin_update_manager/page/action", ["POST"]),
+        ("/astrbot_plugin_update_manager/page/appearance", ["GET"]),
+        ("/astrbot_plugin_update_manager/page/appearance", ["POST"]),
     ]
     manager._fetch_online_plugins.return_value = {
         "demo": {
@@ -631,3 +633,29 @@ def test_dashboard_environment_overrides(monkeypatch):
         NS(get_config=lambda: {"dashboard": {"host": "127.0.0.1"}})
     )
     assert client.restart_url == "https://[::1]:1234/api/stat/restart-core"
+
+
+@pytest.mark.asyncio
+async def test_appearance_persists_per_dashboard_user(page):
+    controller, request = page
+    request.method = "GET"
+    assert await controller.appearance() == (200, {"mode": "auto"})
+    request.username = None
+    assert (await controller.appearance())[0] == 403
+    request.method = "POST"
+    assert (await controller.appearance())[0] == 403
+    request.json.assert_not_called()
+    request.username = "admin"
+    for mode in ("light", "auto", "dark"):
+        request.json.return_value = {"mode": mode}
+        assert await controller.appearance() == (200, {"mode": mode})
+    for payload in ({"mode": "system"}, {"mode": []}, None, []):
+        request.json.return_value = payload
+        assert (await controller.appearance())[0] == 400
+    request.method = "GET"
+    request.username = "../other"
+    assert await controller.appearance() == (200, {"mode": "auto"})
+    request.username = "admin"
+    fresh = type(controller)(controller.manager)
+    assert await fresh.appearance() == (200, {"mode": "dark"})
+    assert not controller.manager._maintenance.path.exists()

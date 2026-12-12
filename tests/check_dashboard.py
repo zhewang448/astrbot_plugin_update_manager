@@ -18,6 +18,20 @@ const state={plan_id:'current',items:[
 last_check:"2026-12-12T12:22:05",maintenance_window:"02:00 – 04:00",locks:{astrbot_plugin_toolbox:"1.7.1"},history:[{name:"语音",action:"update",time:"2026-12-12T12:23:11",ok:false,message:"同步失败"}],backups:[{name:"astrbot_plugin_mrfz",version:"3.8.3",id:"abc",size:98025}]};
 window.AstrBotPluginPage={ready:async()=>{},apiGet:async()=>state,apiPost:async(path,body)=>{window.body=body;return {state,message:"已完成",local:"示例",remote:"示例"}}};
 """
+THEME_MOCK = r"""
+(() => {
+ const sdk=window.AstrBotPluginPage, get=sdk.apiGet, post=sdk.apiPost;
+ sdk.onContext=handler=>{window.setHost=dark=>{
+    document.documentElement.dataset.theme=dark?"dark":"light";
+    handler({isDark:dark});
+ }; window.setHost(false)};
+ sdk.apiGet=async(p,q)=>p==="page/appearance"?{mode:sessionStorage.mode||"auto"}:get(p,q);
+ sdk.apiPost=async(p,b)=>{
+    if(p!=="page/appearance")return post(p,b);
+    sessionStorage.mode=b.mode;return b;
+ };
+})();
+"""
 OUTPUT = Path(sys.argv[1])
 OUTPUT.mkdir(exist_ok=True, parents=True)
 with sync_playwright() as playwright:
@@ -31,7 +45,7 @@ with sync_playwright() as playwright:
             page.set_default_timeout(5000)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.add_init_script(BRIDGE)
+            page.add_init_script(BRIDGE + THEME_MOCK)
             page.route(
                 "**/*",
                 lambda route: route.fulfill(
@@ -58,6 +72,19 @@ with sync_playwright() as playwright:
 
             click("#query").wait_for()
             capture("home")
+            for appearance in ("light", "dark"):
+                click("#choose-mode").click()
+                click(f"[data-mode={appearance}]").click()
+                page.wait_for_function(
+                    "v=>document.documentElement.dataset.appearance===v", arg=appearance
+                )
+                page.evaluate("v=>setHost(v==='light')", appearance)
+                assert (
+                    page.evaluate("document.documentElement.dataset.theme")
+                    == appearance
+                )
+                capture("home-" + appearance)
+
             click("#all").check()
             click("#apply").click()
             click("#confirm").click()
@@ -78,5 +105,20 @@ with sync_playwright() as playwright:
             page.wait_for_function("window.body?.action==='check'")
             assert not errors, errors
             print(style, width, "passed")
+            page.reload()
+            page.wait_for_function(
+                "document.documentElement.dataset.appearance==='dark'"
+            )
+            click("#choose-mode").click()
+            click("[data-mode=auto]").click()
+            page.wait_for_function(
+                "document.documentElement.dataset.appearance==='auto'"
+            )
+            for dark in (True, False):
+                page.evaluate("v=>setHost(v)", dark)
+                assert page.evaluate("document.documentElement.dataset.theme") == (
+                    "dark" if dark else "light"
+                )
+            assert not errors, errors
             page.close()
     browser.close()

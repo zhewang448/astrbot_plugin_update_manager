@@ -19,10 +19,6 @@ const empty = (t) => '<div class="empty">' + esc(t) + "</div>";
 let view = "home",
   data,
   busy = false;
-document.documentElement.dataset.theme =
-  document.documentElement.dataset.theme ||
-  new URLSearchParams(location.search).get("theme") ||
-  (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 const post = (action, params = {}) =>
   bridge.apiPost("page/action", { action, ...params });
 function notify(t = "", fail = false) {
@@ -106,6 +102,31 @@ const button = (act, name, text, cls = "light", id = "") =>
   '">' +
   text +
   "</button>";
+const glyphs = {
+  home: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z",
+  backups: "M3 4h18v5H3zM5 9v11h14V9m-9 5h4",
+  locks: "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3m-4 5v2",
+  history: "M4 9a9 9 0 1 1 .7 8M4 4v5h5m3-2v6l4 2",
+  changelog: "M5 3h10l4 4v14H5zM14 3v5h5M9 12h6m-6 4h4",
+  unlock: "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0m-4 15v2",
+  backup: "M3 8l9-5 9 5-9 5zM3 8v9l9 5 9-5V8m-9 5v9M7 6l9 5",
+  update: "M12 20V4m-6 6 6-6 6 6",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0zm-2 5 6 6",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM12 7v5l4 2",
+  branch:
+    "M7 7a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm10-10a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM7 7v10m10-6q0 4-5 4t-5 2",
+  arrow: "M4 12h16m-6-6 6 6-6 6",
+};
+glyphs.lock = glyphs.locks;
+function icon(key) {
+  return (
+    '<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="' +
+    glyphs[key] +
+    '"/></svg>'
+  );
+}
+for (const tab of document.querySelectorAll("nav button"))
+  tab.insertAdjacentHTML("afterbegin", icon(tab.dataset.view));
 const src = {
   market: "插件市场",
   repository: "原仓库",
@@ -152,55 +173,51 @@ function selectionState() {
 }
 function rows() {
   const list = visible();
+  document
+    .querySelectorAll("[data-state]")
+    .forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.state === filter)),
+    );
   $("#rows").innerHTML =
     list
       .map((i, index) => {
         const locked = !!data.locks[i.name];
-        return (
-          '<div class="plugin" style="--delay:' +
-          Math.min(index * 28, 225) +
-          'ms"><input type="checkbox" aria-label="选择 ' +
-          esc(i.label) +
-          '" data-select="' +
-          esc(i.name) +
-          '" ' +
-          (selection.has(i.name) ? "checked " : "") +
-          (i.available ? "" : "disabled") +
-          '><div class="label"><span aria-hidden="true" class="monogram">' +
-          esc(Array.from(i.label)[0]) +
-          "</span><div><b>" +
-          esc(i.label) +
-          "</b><small>" +
-          esc(i.name) +
-          '</small></div></div><div class="version">' +
-          esc(i.version) +
-          (i.online && i.online !== i.version
-            ? " <span>→ " + esc(i.online) + "</span>"
-            : "") +
-          '<small class="' +
-          (i.blocked ? "bad" : i.available ? "good" : "") +
-          '">' +
-          esc(
-            locked
-              ? "已锁定"
-              : i.blocked ||
-                  (i.available
-                    ? "可更新"
-                    : i.online
-                      ? "无需更新"
-                      : "未检查或已跳过"),
-          ) +
-          '</small></div><div class="source">' +
-          esc(src[i.source] || i.source || "本机") +
-          "<small>" +
-          esc([i.repository, i.ref, i.sha].filter(Boolean).join(" · ")) +
-          '</small></div><div class="actions">' +
-          button("changelog", i.name, "日志") +
-          button(locked ? "unlock" : "lock", i.name, locked ? "解锁" : "锁定") +
-          button("backup", i.name, "备份") +
-          (i.available ? button("update", i.name, "更新", "primary") : "") +
-          "</div></div>"
+        const status = locked
+          ? "locked"
+          : i.blocked
+            ? "blocked"
+            : i.available
+              ? "available"
+              : i.online
+                ? "current"
+                : "unseen";
+        const label = {
+          locked: "已锁定",
+          blocked: i.blocked,
+          available: "可更新",
+          current: "已是最新",
+          unseen: "未检查或已跳过",
+        }[status];
+        const hash = Array.from(i.name).reduce(
+          (n, c) => (Math.imul(n, 31) + c.charCodeAt(0)) >>> 0,
+          0,
         );
+        const hue = [219, 267, 166, 26, 337, 201, 245][hash % 7];
+        const controls = [
+          ["changelog", "版本日志"],
+          locked ? ["unlock", "解除锁定"] : ["lock", "锁定版本"],
+          ["backup", "备份源码"],
+        ];
+        return `<div class="plugin" data-status="${status}" style="--delay:${Math.min(index * 23, 160)}ms">
+          <input type="checkbox" aria-label="选择 ${esc(i.label)}" data-select="${esc(i.name)}" ${selection.has(i.name) ? "checked" : ""} ${i.available ? "" : "disabled"}>
+          <div class="label"><span aria-hidden="true" class="monogram" style="--hue:${hue}">${esc(Array.from(i.label)[0])}</span>
+            <div><b>${esc(i.label)}</b><small>${esc(i.name)}</small></div></div>
+          <div class="version"><code>${esc(i.version)}${i.online && i.online !== i.version ? icon("arrow") + "<strong>" + esc(i.online) + "</strong>" : ""}</code>
+            <small class="status">${esc(label)}</small></div>
+          <div class="source"><div>${icon("branch")}${esc(src[i.source] || i.source || "本机")}${i.ref ? "<code>" + esc(i.ref) + "</code>" : ""}</div>
+            <small>${esc([i.repository, i.sha].filter(Boolean).join(" · "))}</small></div>
+          <div class="actions">${controls.map(([act, text]) => `<button class="utility" title="${text}" aria-label="${text} · ${esc(i.label)}" data-act="${act}" data-name="${esc(i.name)}">${icon(act)}<span>${{ lock: "锁定", unlock: "解锁", backup: "备份", changelog: "日志" }[act]}</span></button>`).join("")}
+           ${i.available ? button("update", i.name, icon("update") + "更新", "install") : ""}</div></div>`;
       })
       .join("") || empty("没有符合条件的插件");
   selectionState();
@@ -227,59 +244,33 @@ function render() {
     for (const key of selection)
       if (!data.items.some((i) => i.name === key && i.available))
         selection.delete(key);
-    content =
-      '<div id="overview"><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="16" stroke-width="4" stroke="var(--soft)" fill="none"/><circle class="ring" pathLength="100" cx="20" cy="20" r="16" fill="none" stroke="var(--brand)" stroke-linecap="round" stroke-width="4" style="--amount:' +
-      (100 * data.items.filter((i) => i.online).length) /
-        Math.max(1, data.items.length) +
-      '"/><text x="20" y="23.1" text-anchor="middle" fill="var(--brand)" font-weight="650" font-size="9" transform="rotate(90 20 20)">' +
-      Math.round(
-        (100 * data.items.filter((i) => i.online).length) /
-          Math.max(1, data.items.length),
-      ) +
-      "%</text></svg><div><strong>" +
-      (count
-        ? count + " 个插件可更新"
-        : "已安装 " + data.items.length + " 个插件") +
-      "</strong><p>已核对 " +
-      data.items.filter((i) => i.online).length +
-      " / " +
-      data.items.length +
-      "　锁定 " +
-      Object.keys(data.locks).length +
-      "　备份 " +
-      data.backups.length +
-      '</p></div><div class="overview-chart"><div class="matrix" aria-hidden="true">' +
-      ["available", "blocked", "locked", "other"]
-        .map((key, k) =>
-          counts[key]
-            ? '<i style="flex:' +
-              counts[key] +
-              ";--delay:" +
-              80 * k +
-              'ms" class="' +
-              key +
-              '"></i>'
-            : "",
-        )
-        .join("") +
-      '</div><div class="keys">' +
-      ["available", "blocked", "locked"]
-        .map(
-          (key) =>
-            '<button data-state="' +
-            key +
-            '">' +
-            { available: "可更新", blocked: "已阻止", locked: "已锁定" }[key] +
-            " <b>" +
-            counts[key] +
-            "</b></button>",
-        )
-        .join("") +
-      '</div></div><div class="window"><small>自动维护时段 · 主机时间</small><code>' +
-      esc(data.maintenance_window || "不限时段") +
-      '</code></div></div><section class="sheet"><div class="toolbar"><input type="search" id="query" aria-label="搜索插件" placeholder="搜索名称、插件 ID 或仓库" value="' +
-      esc(query) +
-      '"><select aria-label="状态" id="filter"><option value="all">全部状态</option><option value="available">可更新</option><option value="locked">已锁定</option><option value="blocked">已阻止</option></select><button data-act="update" id="apply" class="primary">更新选中</button></div><div class="plugin labels"><input type="checkbox" id="all" aria-label="全选当前可更新插件"><span>插件</span><span>版本</span><span>来源与分支</span><span>操作</span></div><div id="rows"></div></section>';
+    const checked = data.items.filter((i) => i.online).length;
+    const caption = count
+      ? count + " 个插件可更新"
+      : checked === data.items.length && checked && !counts.blocked
+        ? "暂无可用更新"
+        : "已安装 " + data.items.length + " 个插件";
+    content = `
+    <section id="overview">
+       <div class="digest"><svg class="parcel" viewBox="0 0 110 94" fill="none" aria-hidden="true">
+        <path fill="currentColor" opacity=".08" d="m7 66 46-21 49 21-49 23z"/>
+        <path fill="#4074e7" d="m22 42 32 15v25L22 66z"/><path fill="#254bbb" d="M54 57 86 42v24L54 82z"/>
+        <path fill="#203b92" d="M22 42 54 27 86 42 54 57z"/>
+        <g class="lid"><path fill="#4776ed" d="m19 24 35 16v10L19 34z"/><path fill="#2853c4" d="m54 40 35-16v10L54 50z"/>
+        <path fill="#8cb7ff" d="M19 24 54 8 89 24 54 40z"/>
+        <path fill="#dae8ff" d="m33 17.6 35 16 8-3.65-35-16z"/><path fill="#b6d0ff" d="m68 33.6 8-3.65v10l-8 3.65z"/></g>
+        <path stroke="#d2e5ff" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" d="m34 59 5-3 5 8m-5-8v13"/>
+        <path class="star" fill="currentColor" d="m93 4 2 7 7 2-7 2-2 7-2-7-7-2 7-2zM12 35l1.5 5.5L19 42l-5.5 1.5L12 49l-1.5-5.5L5 42l5.5-1.5z"/></svg>
+        <div><h2>${caption}</h2><p>已核对 ${checked} / ${data.items.length}　·　${data.backups.length} 份备份</p></div></div>
+       <div class="overview-chart"><div class="keys">${["available", "blocked", "locked"].map((key) => `<button data-state="${key}">${{ available: "可更新", blocked: "已阻止", locked: "已锁定" }[key]} <b>${counts[key]}</b></button>`).join("")}</div>
+       <div class="matrix" aria-hidden="true">${["available", "blocked", "locked", "other"].map((key) => (counts[key] ? `<i style="flex:${counts[key]}" class="${key}"></i>` : "")).join("")}</div></div>
+       <div class="window"><small>${icon("clock")}自动维护 · 主机时间</small><code>${esc(data.maintenance_window || "不限时段")}</code></div>
+    </section>
+    <section class="sheet inventory">
+     <div class="toolbar"><label class="search">${icon("search")}<input type="search" id="query" aria-label="搜索插件" placeholder="搜索名称、插件 ID 或仓库" value="${esc(query)}"></label>
+     <select aria-label="状态" id="filter"><option value="all">全部状态</option><option value="available">可更新</option><option value="locked">已锁定</option><option value="blocked">已阻止</option></select><button data-act="update" id="apply" class="primary">更新选中</button></div>
+     <div class="plugin labels"><input type="checkbox" id="all" aria-label="全选当前可更新插件"><span>插件</span><span>版本与状态</span><span>来源与分支</span><span>操作</span></div><div id="rows"></div>
+    </section>`;
     if (data.notes)
       content +=
         '<details class="sheet pad"><summary>检查说明</summary><pre id="result">' +

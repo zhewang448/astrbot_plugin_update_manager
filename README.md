@@ -310,6 +310,12 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 重启功能参考并移植自 [Zhalstar](https://github.com/Zhalstar) 的
 [`astrbot_plugin_restart`](https://github.com/Zhalstar/astrbot_plugin_restart) 项目。感谢原作者的开源贡献。
 
+## 管理页面外观
+
+在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
+
+默认跟随 AstrBot。点击「可更新」「已阻止」或「已锁定」可筛选列表。桌面端悬停在操作图标上可查看名称，手机端直接显示操作文字。
+
 ## 本地验证与发布
 
 在 `test` 分支安装 `requirements.txt` 和工作流列出的测试依赖，执行 `python -m pytest -q tests`。运行 `python -m playwright install chromium` 后，用 `python tests/check_dashboard.py ./dist/screens` 检查桌面和手机布局。页面测试使用模拟数据，不连接机器人。

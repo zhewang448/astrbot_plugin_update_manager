@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
+import re
 import traceback
-from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+import tempfile
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,12 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.utils.version_comparator import VersionComparator
 
 from .dashboard_client import DashboardClient
+from .maintenance import (
+    MaintenanceActions,
+    MaintenanceStore,
+    compatibility_error,
+    in_window,
+)
 from .plugin_utils import (
     BoundedCache,
     CustomSourceBinding,
@@ -73,6 +82,7 @@ class GitHubRequestError(RuntimeError):
 class UpdateCheckResult:
     status: str
     updates: list[dict[str, Any]] = field(default_factory=list)
+    checked: list[dict[str, Any]] = field(default_factory=list)
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     not_found: list[dict[str, Any]] = field(default_factory=list)
     invalid_versions: list[dict[str, Any]] = field(default_factory=list)
@@ -88,10 +98,16 @@ class UpdateCheckResult:
 @register(
     PLUGIN_NAME,
     "bushikq",
-    "一个用于一键更新和管理所有 AstrBot 插件的工具，支持定时检查",
-    "2.8.4",
+    "检查、备份、更新与回滚 AstrBot 插件，支持定时维护和框架更新",
+    "3.0.0",
 )
-class PluginUpdateManager(Star):
+class PluginUpdateManager(MaintenanceActions, Star):
+    _maintenance: MaintenanceStore | None = None
+    maintenance_window = ""
+    _scheduled_jobs: set[asyncio.Task] | None = None
+    _defer_shutdown = False
+    _scheduled_restart = False
+
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
@@ -144,8 +160,12 @@ class PluginUpdateManager(Star):
         )
         self.astrbot_check_times = framework_config.get("check_times", ["04:00"])
         self.astrbot_check_on_startup = framework_config.get("check_on_startup", False)
-        self.custom_plugin_sources = list(plugin_config.get("custom_plugin_sources", []) or [])
-        self.send_changelog_to_admin = plugin_config.get("send_changelog_to_admin", False)
+        self.custom_plugin_sources = list(
+            plugin_config.get("custom_plugin_sources", []) or []
+        )
+        self.send_changelog_to_admin = plugin_config.get(
+            "send_changelog_to_admin", False
+        )
         self.update_report_fields = list(
             notification_config.get(
                 "update_report_fields", ["display_name", "plugin_id", "version"]
@@ -165,8 +185,16 @@ class PluginUpdateManager(Star):
             StarTools.get_data_dir(PLUGIN_NAME) / "pending_restart.json"
         )
 
+        self.maintenance_window = str(
+            plugin_config.get("maintenance_window") or ""
+        ).strip()
+        try:
+            keep = int(plugin_config.get("backup_keep_count", 3))
+        except (ValueError, TypeError):
+            keep = 3
+        self._maintenance = MaintenanceStore(self._pending_restart_path.parent, keep)
         if self.proxy_address:
-            logger.info(f"使用 GitHub 代理：{self.proxy_address}")
+            logger.info("Configured GitHub download mirror")
 
     def _config_section(self, name: str) -> dict[str, Any]:
         section = self.config.get(name)
@@ -253,6 +281,13 @@ class PluginUpdateManager(Star):
                     logger.warning(f"更新管理器配置迁移后保存失败：{exc}")
 
     async def initialize(self):
+        if hasattr(self.context, "register_web_api"):
+            try:
+                from .manager_page import ManagerPage
+            except ImportError:
+                logger.warning("Plugin Pages unavailable", exc_info=True)
+            else:
+                self._manager_page = ManagerPage(self)
         self._refresh_plugin_list_schema()
         self._initialize_scheduler()
 
@@ -282,6 +317,13 @@ class PluginUpdateManager(Star):
             )
 
     async def terminate(self):
+        # A scheduled self-update unloads this instance from inside an APScheduler job.
+        # Cancelling its executor here would interrupt the native install transaction.
+        if self._scheduled_jobs and asyncio.current_task() in self._scheduled_jobs:
+            self._defer_shutdown = True
+            if self.scheduler and self.scheduler.running:
+                self.scheduler.pause()
+            return
         startup_task = self._startup_task
         self._startup_task = None
         if (
@@ -385,6 +427,7 @@ class PluginUpdateManager(Star):
 
     def _initialize_scheduler(self) -> None:
         self.scheduler = AsyncIOScheduler()
+
         def add_jobs(
             *,
             mode: object,
@@ -568,60 +611,128 @@ class PluginUpdateManager(Star):
     async def on_plugin_unloaded(self, metadata):
         self._refresh_plugin_list_schema()
 
-    async def _scheduled_update_check(self):
-        if self._update_lock.locked():
-            logger.warning("定时任务：已有插件更新检查正在执行，本次跳过。")
-            return
+    @asynccontextmanager
+    async def _scheduled_batch(self):
+        """Let concurrent scheduled jobs share one final restart."""
+        if self._scheduled_jobs is None:
+            self._scheduled_jobs = set()
+        task = asyncio.current_task()
+        self._scheduled_jobs.add(task)
+        try:
+            # Let jobs that became runnable on this tick join before any restart.
+            await asyncio.sleep(0)
+            yield
+        finally:
+            self._scheduled_jobs.discard(task)
+            if not self._scheduled_jobs:
+                try:
+                    if self._scheduled_restart:
+                        self._scheduled_restart = False
+                        async with self._update_lock:
+                            await self.restart_command()
+                finally:
+                    if self._defer_shutdown:
+                        self._defer_shutdown = False
+                        # APScheduler must finish the current job before shutdown.
+                        task.add_done_callback(
+                            lambda _: asyncio.create_task(self.terminate())
+                        )
 
-        if self.plugin_auto_update:
-            logger.info("定时任务：正在检查并更新插件...")
-            final_message, need_to_restart = await self._check_and_perform_updates()
-        else:
-            logger.info("定时任务：正在检查插件更新（仅通知）...")
-            try:
-                async with self._update_lock:
-                    check_result = await self.get_need_update_plugins_list()
-                final_message = self._format_plugin_check_result(check_result)
-            except Exception as exc:
-                logger.error(f"定时插件检查失败：{traceback.format_exc()}")
-                final_message = f"定时插件检查失败：{exc}"
-            need_to_restart = False
-        await self.send_message_to_admin([Comp.Plain(text=final_message)])
-        if need_to_restart:
-            await self.restart_command()
+    async def _scheduled_update_check(self):
+        async with self._scheduled_batch():
+            allowed = in_window(self.maintenance_window, datetime.now())
+            if self.plugin_auto_update and allowed:
+                final_message, need_to_restart = await self._check_and_perform_updates(
+                    scheduled=True
+                )
+            else:
+                try:
+                    async with self._update_lock:
+                        check_result = await self.get_need_update_plugins_list()
+                    final_message = self._format_plugin_check_result(check_result)
+                except Exception as exc:
+                    logger.exception("Scheduled plugin check failed")
+                    final_message = f"定时插件检查失败：{exc}"
+                if not allowed and self.plugin_auto_update:
+                    final_message += "\n当前不在有效维护时段，仅检查不安装。"
+                need_to_restart = False
+            await self.send_message_to_admin([Comp.Plain(text=final_message)])
+            if need_to_restart:
+                self._scheduled_restart = True
 
     async def _scheduled_astrbot_update(self):
         if not self.astrbot_update_enabled or not self.astrbot_auto_update:
             return
-        if self._update_lock.locked():
-            logger.warning("AstrBot 定时更新：已有更新任务正在执行，本次跳过。")
+        async with self._scheduled_batch():
+            try:
+                async with self._update_lock:
+                    allowed = in_window(self.maintenance_window, datetime.now())
+                    if self.astrbot_framework_auto_update and allowed:
+                        (
+                            result_message,
+                            need_to_restart,
+                            changelog,
+                        ) = await self._perform_astrbot_update()
+                    else:
+                        result_message = await self._check_astrbot_update_only()
+                        if not allowed and self.astrbot_framework_auto_update:
+                            result_message += "\n当前不在有效维护时段，仅检查不安装。"
+                        need_to_restart = False
+                        changelog = ""
+            except Exception as exc:
+                logger.exception("Scheduled framework update failed")
+                result_message = f"AstrBot 定时更新失败：{exc}"
+                need_to_restart = False
+                changelog = ""
+            await self.send_message_to_admin([Comp.Plain(text=result_message)])
+            if changelog:
+                await self._send_astrbot_changelog(changelog)
+            if need_to_restart:
+                self._scheduled_restart = True
+
+    async def _check_background_update(self) -> None:
+        """Block modifications while a prior Dashboard job is still active.
+
+        Raises:
+            RuntimeError: The task is pending or its state cannot be confirmed.
+        """
+        if self._maintenance is None:
             return
-
-        logger.info("AstrBot 定时更新：正在检查框架更新...")
-        try:
-            async with self._update_lock:
-                if self.astrbot_framework_auto_update:
-                    result_message, need_to_restart, changelog = (
-                        await self._perform_astrbot_update()
-                    )
-                else:
-                    result_message = await self._check_astrbot_update_only()
-                    need_to_restart = False
-                    changelog = ""
-        except Exception as exc:
-            logger.error(f"AstrBot 定时更新失败：{traceback.format_exc()}")
-            result_message = f"AstrBot 定时更新失败：{exc}"
-            need_to_restart = False
-            changelog = ""
-
-        await self.send_message_to_admin([Comp.Plain(text=result_message)])
-        if changelog:
-            await self._send_astrbot_changelog(changelog)
-        if need_to_restart:
-            await self.restart_command()
+        state = self._maintenance.read()
+        progress_id = state.get("progress_id")
+        if not progress_id:
+            return
+        if state.get("progress_pid") == os.getpid():
+            dashboard = await self._get_dashboard_client()
+            progress = await dashboard.get_astrbot_update_progress(progress_id)
+            if progress.get("status") == "idle":
+                progress = {
+                    "status": "unknown",
+                    "message": "Dashboard 已无此任务，请核对已安装版本。",
+                }
+            elif progress.get("status") not in {"success", "error"}:
+                raise RuntimeError("上次框架更新仍在后台运行，请稍后再试。")
+        else:
+            progress = {
+                "status": "unknown",
+                "message": "进程已重启，上次框架任务结果未知，请核对已安装版本。",
+            }
+        state.pop("progress_id", None)
+        state.pop("progress_pid", None)
+        before, after = state.pop("progress_versions", ["", ""])
+        self._maintenance.save(state)
+        self._maintenance.record(
+            "framework",
+            "AstrBot",
+            before,
+            after,
+            progress.get("status") == "success",
+            str(progress.get("message") or "框架后台任务已结束"),
+        )
 
     async def _check_astrbot_update_only(self) -> str:
         """仅检查 AstrBot 框架更新并生成通知，不启动更新任务。"""
+        await self._check_background_update()
         dashboard = await self._get_dashboard_client()
         update_info = await dashboard.check_astrbot_update(
             include_prerelease=self.astrbot_include_prerelease
@@ -657,15 +768,25 @@ class PluginUpdateManager(Star):
         lines.append("当前为仅检查模式，未执行更新或重启。")
         return truncate_text("\n".join(lines), MAX_STATUS_MESSAGE_CHARS)
 
-    async def send_message_to_admin(self, msg_components):
-        for admin in self.admin_sid_list:
+    async def send_message_to_admin(self, msg_components, targets=None):
+        failed = []
+        for admin in dict.fromkeys(self.admin_sid_list if targets is None else targets):
             try:
-                await self.context.send_message(admin, MessageChain(msg_components))
-            except Exception as exc:
-                logger.error(f"定时任务：发送给管理员 {admin} 消息失败：{exc}")
+                if (
+                    await self.context.send_message(admin, MessageChain(msg_components))
+                    is False
+                ):
+                    failed.append(admin)
+            except Exception:
+                logger.warning(
+                    "Could not deliver notification to %s", admin, exc_info=True
+                )
+                failed.append(admin)
+        return failed
 
     async def _send_astrbot_changelog(self, changelog: str) -> None:
         """按框架日志阈值向管理员发送更新说明。"""
+        changelog = truncate_text(changelog, MAX_TOTAL_CHANGELOG_CHARS)
         if len(changelog) > self.astrbot_changelog_forward_threshold:
             await self._try_send_changelog_forward([changelog])
             return
@@ -673,6 +794,7 @@ class PluginUpdateManager(Star):
 
     async def restart_command(self, notify_admin: bool = True) -> str | None:
         try:
+            await self._check_background_update()
             dashboard = await self._get_dashboard_client()
             logger.info("准备执行重启...")
             await dashboard.restart()
@@ -696,6 +818,7 @@ class PluginUpdateManager(Star):
 
         调用方必须持有 ``_update_lock``，以避免与插件安装、更新或数据清理并发。
         """
+        await self._check_background_update()
         dashboard = await self._get_dashboard_client()
         update_info = await dashboard.check_astrbot_update(
             include_prerelease=self.astrbot_include_prerelease
@@ -726,6 +849,12 @@ class PluginUpdateManager(Star):
             proxy=self.proxy_address,
             reboot=False,
         )
+        if self._maintenance:
+            state = self._maintenance.read()
+            state["progress_id"] = progress_id
+            state["progress_pid"] = os.getpid()
+            state["progress_versions"] = [current_version, target_version]
+            self._maintenance.save(state)
         last_message = ""
         for _ in range(600):
             progress = await dashboard.get_astrbot_update_progress(progress_id)
@@ -733,7 +862,21 @@ class PluginUpdateManager(Star):
             message = str(progress.get("message") or "")
             if message and message != last_message:
                 last_message = message
-                logger.info(f"AstrBot 更新：{message}")
+                logger.info("AstrBot update progress: %s", message)
+            if status in {"success", "error"} and self._maintenance:
+                state = self._maintenance.read()
+                state.pop("progress_id", None)
+                state.pop("progress_pid", None)
+                state.pop("progress_versions", None)
+                self._maintenance.save(state)
+                self._maintenance.record(
+                    "framework",
+                    "AstrBot",
+                    current_version,
+                    target_version,
+                    status == "success",
+                    message,
+                )
             if status == "success":
                 changelog = ""
                 if release:
@@ -755,13 +898,52 @@ class PluginUpdateManager(Star):
             "",
         )
 
-    async def _check_and_perform_updates(self) -> tuple[str, bool]:
-        if self._update_lock.locked():
-            return "已有一次插件更新检查正在执行，请稍后再试。", False
-
+    async def _check_and_perform_updates(
+        self,
+        selected: set[str] | None = None,
+        *,
+        expected: dict[str, dict] | None = None,
+        scheduled: bool = False,
+    ) -> tuple[str, bool]:
         async with self._update_lock:
             try:
+                await self._check_background_update()
                 check_result = await self.get_need_update_plugins_list()
+                if selected is not None:
+                    check_result.updates = [
+                        p for p in check_result.updates if p["name"] in selected
+                    ]
+                if scheduled and not in_window(self.maintenance_window, datetime.now()):
+                    return self._format_plugin_check_result(
+                        check_result
+                    ) + "\n已过维护时段，仅检查不安装。", False
+                if expected is not None:
+                    fields = (
+                        "name",
+                        "version",
+                        "root_dir_name",
+                        "online_version",
+                        "source_type",
+                        "repository_url",
+                        "market_id",
+                        "source_ref",
+                        "commit_sha",
+                        "download_url",
+                    )
+                    if (
+                        len(check_result.updates) != len(expected)
+                        or {row["name"] for row in check_result.updates}
+                        != set(expected)
+                        or any(
+                            row.get(key) != expected[row["name"]].get(key)
+                            for row in check_result.updates
+                            for key in fields
+                        )
+                    ):
+                        return (
+                            "更新计划或来源已变化，请重新检查并确认。未执行安装。",
+                            False,
+                        )
                 if not check_result.updates:
                     message = self._format_plugin_check_result(check_result)
                     logger.info(message)
@@ -784,7 +966,7 @@ class PluginUpdateManager(Star):
                 for plugin in ordered_updates:
                     plugin_name = plugin["name"]
                     try:
-                        await self._apply_plugin_update(plugin)
+                        await self._perform_plugin_change(plugin, "update")
                         source_label = {
                             "custom": "自定义源",
                             "repository": "原 GitHub 仓库",
@@ -800,7 +982,9 @@ class PluginUpdateManager(Star):
                     except Exception as exc:
                         failed_plugins.append(plugin_name)
                         error_messages.append(f"更新插件 {plugin_name} 失败：{exc}")
-                        logger.error(f"更新插件 {plugin_name} 失败：{traceback.format_exc()}")
+                        logger.warning(
+                            "Update failed for %s: %s", plugin_name, type(exc).__name__
+                        )
 
                 lines = [
                     format_update_report(
@@ -829,10 +1013,11 @@ class PluginUpdateManager(Star):
                     and succeeded_update_info
                     and self.admin_sid_list
                 ):
-                    asyncio.create_task(
-                        self._build_and_send_changelogs(succeeded_update_info),
-                        name=f"{PLUGIN_NAME}:send-changelogs",
-                    )
+                    try:
+                        await self._build_and_send_changelogs(succeeded_update_info)
+                    except Exception:
+                        logger.exception("Failed to send plugin changelogs")
+                        lines.append("插件已更新，发送变更日志失败。")
 
                 return (
                     truncate_text("\n\n".join(lines), MAX_STATUS_MESSAGE_CHARS),
@@ -859,9 +1044,7 @@ class PluginUpdateManager(Star):
             return truncate_text(message, MAX_STATUS_MESSAGE_CHARS)
 
         lines = [
-            format_update_report(
-                check_result.updates, self._get_update_report_fields()
-            )
+            format_update_report(check_result.updates, self._get_update_report_fields())
         ]
         if notes:
             lines.append(notes)
@@ -870,6 +1053,13 @@ class PluginUpdateManager(Star):
     @staticmethod
     def _format_check_notes(result: UpdateCheckResult) -> str:
         lines: list[str] = []
+        blocked = [
+            f"{item['name']}（{item['blocked']}）"
+            for item in result.checked
+            if item.get("blocked")
+        ]
+        if blocked:
+            lines.append("已跳过：" + "、".join(blocked))
         if result.failed_plugins:
             lines.append(
                 "加载失败："
@@ -883,9 +1073,7 @@ class PluginUpdateManager(Star):
                 f"{item['name']} -> {', '.join(item['candidates'])}"
                 for item in result.ambiguous
             )
-            lines.append(
-                f"同名匹配存在歧义，已跳过：{details}。可绑定自定义更新源。"
-            )
+            lines.append(f"同名匹配存在歧义，已跳过：{details}。可绑定自定义更新源。")
         if result.not_found:
             lines.append(
                 "市场无匹配且无可检查的 GitHub 来源："
@@ -953,7 +1141,9 @@ class PluginUpdateManager(Star):
     def _build_local_plugin_test_report(
         self, entries: list[dict[str, str]] | None = None
     ) -> str:
-        entries = entries if entries is not None else self._get_local_plugin_preview_entries()
+        entries = (
+            entries if entries is not None else self._get_local_plugin_preview_entries()
+        )
         if not entries:
             return "本机没有可用于预览的已加载插件。"
         return format_update_report(entries, self._get_update_report_fields())
@@ -961,7 +1151,7 @@ class PluginUpdateManager(Star):
     async def _build_local_plugin_changelog_nodes(
         self, entries: list[dict[str, str]]
     ) -> list[str]:
-        plugin_dir_base = Path(__file__).resolve().parent.parent
+        plugin_dir_base = Path(self.context._star_manager.plugin_store_path)
         node_texts: list[str] = []
         for entry in entries:
             display_name = entry.get("display_name") or entry["name"]
@@ -1000,31 +1190,37 @@ class PluginUpdateManager(Star):
             return "【AstrBot】\n\n未获取到可用的发布更新日志。"
         version = str(release.get("version") or "未知版本")
         notes = str(release.get("notes") or "本次发布未提供更新日志。")
-        return f"【AstrBot】\n最近一次发布：{version}\n\n{notes}"
-
-
-
+        return truncate_text(
+            f"【AstrBot】\n最近一次发布：{version}\n\n{notes}",
+            MAX_TOTAL_CHANGELOG_CHARS,
+        )
 
     async def _fetch_online_plugins(
-        self, session: aiohttp.ClientSession, registry_url: str = ""
+        self,
+        session: aiohttp.ClientSession,
+        registry_url: str = "",
+        *,
+        no_proxy: bool = False,
     ) -> object | None:
         for url in (registry_url,) if registry_url else MARKET_URLS:
-            proxied_url = apply_github_proxy(url, self.proxy_address)
+            proxied_url = (
+                url if no_proxy else apply_github_proxy(url, self.proxy_address)
+            )
             try:
                 async with session.get(proxied_url) as response:
                     if response.status != 200:
                         logger.warning(
-                            f"请求插件市场 {url} 失败，状态码：{response.status}"
+                            "Plugin market returned HTTP %s", response.status
                         )
                         continue
                     remote_data = await response.json(content_type=None)
                     if isinstance(remote_data, (dict, list)) and remote_data:
-                        logger.info(f"成功从 {url} 获取插件市场数据。")
+                        logger.info("Fetched plugin market data")
                         return remote_data
-                    logger.warning(f"插件市场 {url} 返回了空数据或未知格式。")
+                    logger.warning("Plugin market returned empty or invalid data")
             except Exception as exc:
-                logger.warning(f"请求插件市场 {url} 失败：{exc}")
-        logger.error("所有插件市场地址均请求失败。")
+                logger.warning("Plugin market request failed: %s", type(exc).__name__)
+        logger.error("All plugin market requests failed")
         return None
 
     def _github_api_headers(
@@ -1058,10 +1254,13 @@ class PluginUpdateManager(Star):
                 rate_limit_hint = parse_rate_limit_headers(response.headers)
                 raise GitHubRequestError(response.status, rate_limit_hint)
             value = await response.text()
-            self._http_cache.set(url, {
-                "etag": response.headers.get("ETag", ""),
-                "value": value,
-            })
+            self._http_cache.set(
+                url,
+                {
+                    "etag": response.headers.get("ETag", ""),
+                    "value": value,
+                },
+            )
             return value
 
     async def _fetch_json_cached(
@@ -1081,10 +1280,15 @@ class PluginUpdateManager(Star):
         session: aiohttp.ClientSession,
         binding,
     ) -> dict[str, str]:
-        repo_api = (
-            f"https://api.github.com/repos/{binding.owner}/{binding.repo}"
-        )
+        repo_api = f"https://api.github.com/repos/{binding.owner}/{binding.repo}"
         target_ref = binding.branch
+        if binding.channel == "release":
+            release = await self._fetch_json_cached(
+                session, f"{repo_api}/releases/latest"
+            )
+            target_ref = str(release.get("tag_name") or "").strip()
+            if not target_ref or release.get("prerelease") or release.get("draft"):
+                raise RuntimeError("未找到可用的正式发行标签")
         if not target_ref:
             repo_info = await self._fetch_json_cached(session, repo_api)
             target_ref = str(repo_info.get("default_branch") or "").strip()
@@ -1094,7 +1298,7 @@ class PluginUpdateManager(Star):
         commit_api = f"{repo_api}/commits/{quote(target_ref, safe='')}"
         commit_info = await self._fetch_json_cached(session, commit_api)
         commit_sha = str(commit_info.get("sha") or "").strip()
-        if len(commit_sha) != 40:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
             raise RuntimeError("GitHub 未返回有效的提交 SHA")
 
         metadata = None
@@ -1121,13 +1325,11 @@ class PluginUpdateManager(Star):
         if not metadata:
             if metadata_error is not None:
                 raise RuntimeError("原仓库的插件 metadata 无效。") from metadata_error
-            raise RuntimeError("原仓库的目标提交中找不到 metadata.yaml 或 metadata.yml。")
+            raise RuntimeError(
+                "原仓库的目标提交中找不到 metadata.yaml 或 metadata.yml。"
+            )
 
-        download_url = apply_github_proxy(
-            f"https://github.com/{binding.owner}/{binding.repo}/archive/"
-            f"{commit_sha}.zip",
-            self.proxy_address,
-        )
+        download_url = f"{binding.repo_url}/archive/{commit_sha}.zip"
         return {
             **metadata,
             "ref": target_ref,
@@ -1136,7 +1338,6 @@ class PluginUpdateManager(Star):
             "download_url": download_url,
         }
 
-
     @staticmethod
     def _append_version_update(
         result: UpdateCheckResult,
@@ -1144,9 +1345,14 @@ class PluginUpdateManager(Star):
         online_version: str,
         **source_fields: Any,
     ) -> None:
+        item = {**plugin, "online_version": online_version, **source_fields}
+        result.checked.append(item)
+        if item.get("blocked"):
+            return
         local_version = clean_version(plugin["version"])
         remote_version = clean_version(online_version)
         if not is_valid_version(local_version) or not is_valid_version(remote_version):
+            item["blocked"] = "版本号无效，无法比较"
             result.invalid_versions.append(
                 {
                     "name": plugin["name"],
@@ -1161,7 +1367,12 @@ class PluginUpdateManager(Star):
                 VersionComparator.compare_version(local_version, remote_version) == -1
             )
         except Exception as exc:
-            logger.error(f"比较插件 {plugin['name']} 的版本时出错：{exc}")
+            logger.warning(
+                "Version comparison failed for %s: %s",
+                plugin["name"],
+                type(exc).__name__,
+            )
+            item["blocked"] = "版本号无法比较"
             result.invalid_versions.append(
                 {
                     "name": plugin["name"],
@@ -1172,19 +1383,14 @@ class PluginUpdateManager(Star):
             return
 
         if is_updatable:
-            result.updates.append(
-                {
-                    **plugin,
-                    "online_version": online_version,
-                    **source_fields,
-                }
-            )
+            result.updates.append(item)
 
     async def _apply_plugin_update(self, plugin: dict[str, Any]) -> None:
         """Apply the resolved source through AstrBot's native plugin manager."""
         update = self.context._star_manager.update_plugin
         parameters = inspect.signature(update).parameters
-        kwargs = {"plugin_name": plugin["name"], "proxy": self.proxy_address}
+        proxy = plugin.get("proxy", self.proxy_address)
+        kwargs = {"plugin_name": plugin["name"], "proxy": proxy}
         if plugin.get("failed"):
             if "failed_dir_name" not in parameters:
                 raise RuntimeError("修复加载失败的插件需要 AstrBot 4.30.2 或更新版本。")
@@ -1194,30 +1400,36 @@ class PluginUpdateManager(Star):
             kwargs["repo_url"] = repo_url
         download_url = plugin.get("download_url", "")
         if download_url and "download_url" in parameters:
-            kwargs["download_url"] = apply_github_proxy(
-                download_url, self.proxy_address
-            )
+            kwargs["download_url"] = apply_github_proxy(download_url, proxy)
         elif plugin["source_type"] != "market" or (
             "repo_url" not in kwargs
             and (
                 normalize_repo(repo_url) != normalize_repo(plugin.get("repo"))
-                or migrate_github_owner_url(plugin.get("repo")) != str(plugin.get("repo") or "").strip()
+                or migrate_github_owner_url(plugin.get("repo"))
+                != str(plugin.get("repo") or "").strip()
             )
         ):
             raise RuntimeError("当前 AstrBot 版本无法使用本次确认的插件来源。")
         await update(**kwargs)
 
     async def get_need_update_plugins_list(
-        self, *, repair_target: str = ""
+        self,
+        *,
+        repair_target: str = "",
+        reinstall_target: str = "",
+        no_proxy: bool = False,
     ) -> UpdateCheckResult:
         """Check installed plugins or resolve the source of one failed installation.
 
         Args:
             repair_target: Name or installation directory selected by an administrator.
+            reinstall_target: Exact loaded plugin selected for reinstallation.
+            no_proxy: Bypass the GitHub prefix for this manual source lookup.
 
         Returns:
             The version check and any verified source for the selected repair.
         """
+        pins = self.maintenance_snapshot()["locks"]
         black_set = {normalize_name(n) for n in self.black_plugin_list if n}
         white_set = {normalize_name(n) for n in self.white_plugin_list if n}
         bindings, claimed_plugins, config_errors = parse_custom_source_bindings(
@@ -1258,7 +1470,9 @@ class PluginUpdateManager(Star):
             name = str(plugin.get("name") or "").strip()
             if not name or plugin.get("reserved"):
                 continue
-            if not repair_target and (
+            if reinstall_target and (name != reinstall_target or plugin.get("failed")):
+                continue
+            if not (repair_target or reinstall_target) and (
                 normalize_name(name) in black_set
                 or (white_set and normalize_name(name) not in white_set)
             ):
@@ -1274,6 +1488,11 @@ class PluginUpdateManager(Star):
                 }
             )
 
+        if reinstall_target and len(local_plugins) != 1:
+            result.source_errors.append(
+                {"name": reinstall_target, "error": "找不到唯一匹配的本地插件。"}
+            )
+            return result
         if repair_target:
             local_plugins = [
                 plugin
@@ -1334,11 +1553,16 @@ class PluginUpdateManager(Star):
                     if registry_url.rstrip("/") in MARKET_URLS:
                         registry_url = ""
                     if registry_url not in registries:
-                        data = (
-                            await self._fetch_online_plugins(session, registry_url)
-                            if registry_url
-                            else await self._fetch_online_plugins(session)
-                        )
+                        if no_proxy:
+                            data = await self._fetch_online_plugins(
+                                session, registry_url, no_proxy=True
+                            )
+                        else:
+                            data = (
+                                await self._fetch_online_plugins(session, registry_url)
+                                if registry_url
+                                else await self._fetch_online_plugins(session)
+                            )
                         market_data[registry_url] = data
                         registries[registry_url] = (
                             build_market_index(data) if data else None
@@ -1352,6 +1576,16 @@ class PluginUpdateManager(Star):
                         else None
                     )
                     if match and match.entry:
+                        if not (
+                            match.entry.get("download_url") or match.entry.get("repo")
+                        ):
+                            result.source_errors.append(
+                                {
+                                    "name": name,
+                                    "error": "市场条目缺少可验证的仓库或安装包",
+                                }
+                            )
+                            continue
                         if plugin["failed"] and match.matched_by not in {
                             "install_source",
                             "repo",
@@ -1376,8 +1610,16 @@ class PluginUpdateManager(Star):
                             "matched_by": match.matched_by,
                         }
                         online_version = str(entry.get("version") or "").strip()
-                        if repair_target:
-                            result.repair_candidate = {**plugin, **fields_for_update}
+                        blocked = compatibility_error(entry)
+                        if name in pins:
+                            blocked = f"版本锁定 {pins[name]}"
+                        fields_for_update["blocked"] = blocked
+                        if (repair_target or reinstall_target) and not blocked:
+                            result.repair_candidate = {
+                                **plugin,
+                                **fields_for_update,
+                                "online_version": online_version,
+                            }
                         self._append_version_update(
                             result, plugin, online_version, **fields_for_update
                         )
@@ -1402,7 +1644,10 @@ class PluginUpdateManager(Star):
                     if has_market_source:
                         if index is not None:
                             result.source_errors.append(
-                                {"name": name, "error": "原市场找不到已记录的插件条目。"}
+                                {
+                                    "name": name,
+                                    "error": "原市场找不到已记录的插件条目。",
+                                }
                             )
                         continue
                     if index is None and not github:
@@ -1422,9 +1667,7 @@ class PluginUpdateManager(Star):
                 async with semaphore:
                     try:
                         remote = await self._fetch_custom_source(session, binding)
-                        if normalize_name(remote["name"]) != normalize_name(
-                            plugin["name"]
-                        ):
+                        if remote["name"] != plugin["name"]:
                             raise RuntimeError(
                                 f"远端插件名 {remote['name']} 与本地插件名不一致"
                             )
@@ -1441,14 +1684,24 @@ class PluginUpdateManager(Star):
                             if source_type == "custom"
                             else "repository",
                         }
-                        if repair_target:
-                            result.repair_candidate = {**plugin, **fields_for_update}
+                        blocked = compatibility_error(remote)
+                        if plugin["name"] in pins:
+                            blocked = f"版本锁定 {pins[plugin['name']]}"
+                        fields_for_update["blocked"] = blocked
+                        if (repair_target or reinstall_target) and not blocked:
+                            result.repair_candidate = {
+                                **plugin,
+                                **fields_for_update,
+                                "online_version": remote["version"],
+                            }
                         self._append_version_update(
                             result, plugin, remote["version"], **fields_for_update
                         )
                     except Exception as exc:
                         logger.debug(
-                            "检查插件 %s 的 GitHub 来源失败", plugin["name"], exc_info=True
+                            "检查插件 %s 的 GitHub 来源失败",
+                            plugin["name"],
+                            exc_info=True,
                         )
                         if source_type == "custom":
                             result.custom_source_errors.append(
@@ -1479,6 +1732,12 @@ class PluginUpdateManager(Star):
             or result.unavailable_repositories
         ):
             result.status = "partial"
+        if self._maintenance is not None and not (repair_target or reinstall_target):
+            state = self._maintenance.read()
+            state["last_check"] = (
+                datetime.now().astimezone().isoformat(timespec="seconds")
+            )
+            self._maintenance.save(state)
         self._write_debug_data(local_plugins, market_data, result)
         return result
 
@@ -1490,30 +1749,44 @@ class PluginUpdateManager(Star):
     ) -> None:
         if not self.test_mode:
             return
-        debug_path = Path(__file__).resolve().parent / "test.md"
+        # Do not persist registry payloads or authenticated URLs in debug output.
+        debug_path = self._maintenance.root / "last_check.json"
         try:
-            with debug_path.open("w", encoding="utf-8") as file:
-                file.write(f"于 {datetime.now().isoformat()} 记录\n\n")
-                file.write("## 本地插件\n\n")
-                file.write(json.dumps(local_plugins, ensure_ascii=False, indent=2))
-                file.write("\n\n## 市场数据\n\n")
-                file.write(json.dumps(market_data, ensure_ascii=False, indent=2))
-                file.write("\n\n## 检查结果\n\n")
-                file.write(json.dumps(asdict(result), ensure_ascii=False, indent=2))
-                file.write("\n")
-            logger.info(f"调试模式：已生成 {debug_path.name}。")
-        except Exception as exc:
-            logger.error(f"写入调试文件失败：{exc}")
+            snapshot = {
+                "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "status": result.status,
+                "market_entries": len(market_data),
+                "installed": [item["name"] for item in local_plugins],
+                "checked": [
+                    {
+                        key: item.get(key)
+                        for key in (
+                            "name",
+                            "version",
+                            "online_version",
+                            "source_type",
+                            "commit_sha",
+                        )
+                    }
+                    for item in result.checked
+                ],
+                "updates": [item["name"] for item in result.updates],
+            }
+            debug_path.write_text(
+                json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            logger.warning("Failed to write the local check summary", exc_info=True)
 
     async def _build_and_send_changelogs(
         self, succeeded_updates: list[dict[str, Any]]
     ) -> None:
-        """更新成功后读取各插件本地 CHANGELOG，以合并转发形式发送给管理员。
+        """Send installed changelogs before requesting a restart.
 
-        在后台任务中运行，不阻塞更新结果的返回。任何单个插件的失败都只
-        记录警告，不影响其他插件的日志发送。
+        Args:
+            succeeded_updates: Version ranges confirmed by the installer.
         """
-        plugin_dir_base = Path(__file__).resolve().parent.parent
+        plugin_dir_base = Path(self.context._star_manager.plugin_store_path)
         node_texts: list[str] = []
 
         for info in succeeded_updates:
@@ -1533,7 +1806,9 @@ class PluginUpdateManager(Star):
                 raw_text = await asyncio.to_thread(
                     changelog_path.read_text, encoding="utf-8", errors="replace"
                 )
-                changelog_text = extract_changelog_range(raw_text, old_version, new_version)
+                changelog_text = extract_changelog_range(
+                    raw_text, old_version, new_version
+                )
             except Exception as exc:
                 logger.warning(f"读取插件 {plugin_name} 的 CHANGELOG 失败：{exc}")
                 continue
@@ -1542,7 +1817,9 @@ class PluginUpdateManager(Star):
                 continue
 
             display_name = str(info.get("display_name") or plugin_name or "未知")
-            header = f"【{display_name}】\n{old_version or '未知'} → {new_version or '未知'}"
+            header = (
+                f"【{display_name}】\n{old_version or '未知'} → {new_version or '未知'}"
+            )
             node_texts.append(f"{header}\n\n{changelog_text}")
 
         if not node_texts:
@@ -1555,31 +1832,36 @@ class PluginUpdateManager(Star):
         NodeCls = getattr(Comp, "Node", None)
         NodesCls = getattr(Comp, "Nodes", None)
 
+        targets = self.admin_sid_list
         if NodeCls and NodesCls:
             try:
                 nodes = [
                     NodeCls(
                         uin="0",
                         name="插件更新管理器",
-                        content=[Comp.Plain(text=text)],
+                        content=[
+                            Comp.Plain(
+                                text=truncate_text(text, MAX_TOTAL_CHANGELOG_CHARS)
+                            )
+                        ],
                     )
                     for text in node_texts
                 ]
-                await self.send_message_to_admin([NodesCls(nodes=nodes)])
-                return
+                targets = await self.send_message_to_admin([NodesCls(nodes=nodes)])
+                if not targets:
+                    return
             except Exception as exc:
                 logger.warning(f"发送合并转发失败，降级为长文本：{exc}")
 
         # 降级：拼接成一条长文本，超出限制时截断。
         separator = "\n\n" + "─" * 20 + "\n\n"
         combined = separator.join(node_texts)
-        combined = truncate_text(combined, MAX_TOTAL_CHANGELOG_CHARS)
-        await self.send_message_to_admin(
-            [Comp.Plain(text=f"本次更新日志：\n\n{combined}")]
+        combined = truncate_text(
+            f"本次更新日志：\n\n{combined}", MAX_TOTAL_CHANGELOG_CHARS
         )
+        await self.send_message_to_admin([Comp.Plain(text=combined)], targets)
 
-
-# ===== 管理命令：帮助 =====
+    # ===== 管理命令：帮助 =====
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("更新管理帮助", alias={"updatemanagerhelp"})
     async def update_manager_help_command(self, event: AstrMessageEvent):
@@ -1587,7 +1869,10 @@ class PluginUpdateManager(Star):
         yield event.plain_result(
             "插件更新管理帮助\n\n"
             "【插件更新】\n"
-            "检查插件更新：仅检查可用更新。\n"
+            "检查插件更新 / 插件更新计划：仅检查来源、兼容性和可用更新。\n"
+            "插件更新历史 / 重试更新 [插件名]：查看记录或重试失败项。\n"
+            "锁定插件 <插件名> [版本] / 解除锁定 <插件名> / 查看锁定插件\n"
+            "备份插件 <插件名> / 插件备份列表 [插件名] / 插件回滚 <插件名> [版本或备份 ID]\n"
             "更新所有插件：检查并更新全部符合条件的插件。\n"
             "测试插件管理日志：返回最多 5 个本机插件的测试汇报和更新日志；框架更新开启时附加最近一次 AstrBot 发布日志。\n\n"
             "【插件维护】\n"
@@ -1601,10 +1886,11 @@ class PluginUpdateManager(Star):
             "重启astrbot：重启 AstrBot。"
         ).use_t2i(False)
 
-
-# ===== 管理命令：插件更新 =====
+    # ===== 管理命令：插件更新 =====
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("检查插件更新", alias={"checkpluginupdates", "checkplugins"})
+    @filter.command(
+        "检查插件更新", alias={"checkpluginupdates", "checkplugins", "插件更新计划"}
+    )
     async def check_plugins_command(self, event: AstrMessageEvent):
         """只检查有无可用更新，不执行更新操作。"""
         logger.info("收到用户命令 '检查插件更新'。")
@@ -1620,10 +1906,27 @@ class PluginUpdateManager(Star):
                 yield event.plain_result(f"检查失败：{exc}")
                 return
 
+        report = self._format_plugin_check_result(check_result)
+        if "插件更新计划" in event.message_str and check_result.updates:
+            plan = []
+            for item in check_result.updates:
+                source = {
+                    "market": "市场",
+                    "custom": "自定义源",
+                    "repository": "原仓库",
+                }.get(item["source_type"], "未知")
+                repository = parse_github_repo_ref(item.get("repository_url"))
+                repo = "/".join(repository[:2]) if repository else ""
+                ref = item.get("source_ref", "")
+                sha = item.get("commit_sha", "")[:8]
+                plan.append(
+                    " · ".join(filter(None, [item["name"], source, repo, ref, sha]))
+                )
+            report += "\n\n更新来源\n" + "\n".join(plan)
+            report += "\n安装前备份源码并核对安装包，依赖与数据库不参与回滚。"
         yield event.plain_result(
-            self._format_plugin_check_result(check_result)
+            truncate_text(report, MAX_STATUS_MESSAGE_CHARS)
         ).use_t2i(False)
-
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command(
@@ -1640,8 +1943,8 @@ class PluginUpdateManager(Star):
         result_message, need_to_restart = await self._check_and_perform_updates()
         yield event.plain_result(result_message).use_t2i(False)
         if need_to_restart:
-            await self.restart_command()
-
+            async with self._update_lock:
+                await self.restart_command()
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command(
@@ -1679,15 +1982,117 @@ class PluginUpdateManager(Star):
             "测试更新日志：\n\n" + "\n\n".join(node_texts)
         ).use_t2i(False)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("插件更新历史")
+    async def history_command(self, event: AstrMessageEvent):
+        rows = self.maintenance_snapshot()["history"][:20]
+        lines = [
+            f"{row['time'][:16]} · {row['name']} · {row['action']} · "
+            f"{row['version'] or '-'} → {row['target'] or '-'} · "
+            f"{'成功' if row['ok'] else '失败'} {row['message']}"
+            for row in rows
+        ]
+        yield event.plain_result(
+            truncate_text(
+                "\n".join(lines) or "暂无更新历史。", MAX_STATUS_MESSAGE_CHARS
+            )
+        ).use_t2i(False)
 
-# ===== 管理命令：插件维护 =====
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("重试更新")
+    async def retry_updates_command(self, event: AstrMessageEvent, name: str = ""):
+        latest = {}
+        for row in self.maintenance_snapshot()["history"]:
+            if row["action"] in {"update", "rollback", "repair", "reinstall"}:
+                latest.setdefault(row["name"], row)
+        selected = {
+            key
+            for key, row in latest.items()
+            if row["action"] == "update" and not row["ok"]
+        }
+        if name:
+            selected.intersection_update({name})
+        if not selected:
+            yield event.plain_result("没有可重试的失败更新。")
+            return
+        yield event.plain_result("正在重新检查失败项的来源和版本。")
+        message, restart = await self._check_and_perform_updates(selected=selected)
+        yield event.plain_result(message).use_t2i(False)
+        if restart:
+            async with self._update_lock:
+                await self.restart_command()
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("锁定插件")
+    async def pin_command(self, event: AstrMessageEvent, name: str, version: str = ""):
+        try:
+            message = await self.set_plugin_lock(name, version or None)
+        except Exception as exc:
+            message = f"锁定失败：{exc}"
+        yield event.plain_result(message)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("解除锁定")
+    async def unpin_command(self, event: AstrMessageEvent, name: str):
+        try:
+            message = await self.set_plugin_lock(name, "")
+        except Exception as exc:
+            message = f"解除锁定失败：{exc}"
+        yield event.plain_result(message)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("查看锁定插件")
+    async def pins_command(self, event: AstrMessageEvent):
+        pins = self.maintenance_snapshot()["locks"]
+        lines = [f"{name} · {version}" for name, version in pins.items()]
+        yield event.plain_result(
+            truncate_text(
+                "\n".join(lines) or "暂无版本锁定。", MAX_STATUS_MESSAGE_CHARS
+            )
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("备份插件")
+    async def backup_command(self, event: AstrMessageEvent, name: str):
+        try:
+            message = await self.backup_plugin(name)
+        except Exception as exc:
+            message = f"备份失败：{exc}"
+        yield event.plain_result(message)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("插件备份列表")
+    async def backups_command(self, event: AstrMessageEvent, name: str = ""):
+        rows = self.maintenance_snapshot()["backups"]
+        lines = [
+            f"{row['name']} · {row['version']} · {row['time'][:16]} · {row['size'] / 1024:.1f} KiB\n{row['id']}"
+            for row in rows
+            if not name or row["name"] == name
+        ]
+        yield event.plain_result(
+            truncate_text(
+                "\n".join(lines) or "未找到源码备份。", MAX_STATUS_MESSAGE_CHARS
+            )
+        ).use_t2i(False)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("插件回滚")
+    async def rollback_command(
+        self, event: AstrMessageEvent, name: str, version: str = ""
+    ):
+        yield event.plain_result("正在校验并回滚插件源码。依赖和数据库变更需单独核实。")
+        try:
+            message = await self.rollback_plugin(name, version)
+        except Exception as exc:
+            message = f"回滚失败：{exc}"
+        yield event.plain_result(message)
+
+    # ===== 管理命令：插件维护 =====
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("安装插件", alias={"installplugin", "plugininstall"})
     async def install_plugin_command(self, event: AstrMessageEvent):
         """通过 AstrBot 原生插件管理器安装指定仓库。"""
-        parts = str(getattr(event, "message_str", "") or "").strip().split(
-            maxsplit=1
-        )
+        parts = str(getattr(event, "message_str", "") or "").strip().split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
             yield event.plain_result(
                 "用法：安装插件 <插件仓库链接>\n"
@@ -1708,29 +2113,17 @@ class PluginUpdateManager(Star):
         yield event.plain_result("正在安装插件，请稍候...")
         async with self._update_lock:
             try:
-                install_method = self.context._star_manager.install_plugin
-                install_kwargs = {"repo_url": repo_url}
-                try:
-                    supports_proxy = "proxy" in inspect.signature(
-                        install_method
-                    ).parameters
-                except (TypeError, ValueError):
-                    supports_proxy = False
-                if supports_proxy and self.proxy_address:
-                    install_kwargs["proxy"] = self.proxy_address
-
-                plugin_info = await install_method(**install_kwargs)
+                await self._check_background_update()
+                plugin_info = await self._install_repository(repo_url)
                 installed_name = (
-                    plugin_info.get("name")
-                    if isinstance(plugin_info, dict)
-                    else None
+                    plugin_info.get("name") if isinstance(plugin_info, dict) else None
                 )
                 suffix = f"：{installed_name}" if installed_name else ""
                 yield event.plain_result(
                     f"插件安装成功{suffix}。AstrBot 已完成下载、校验、依赖处理并加载。"
                 ).use_t2i(False)
             except Exception as exc:
-                logger.error(f"安装插件失败：{traceback.format_exc()}")
+                logger.warning("Installation failed: %s", type(exc).__name__)
                 yield event.plain_result(f"插件安装失败：{exc}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -1756,7 +2149,7 @@ class PluginUpdateManager(Star):
                         notes or "未确认修复来源，请检查插件的安装记录或自定义更新源。"
                     )
                 else:
-                    await self._apply_plugin_update(result.repair_candidate)
+                    await self._perform_plugin_change(result.repair_candidate, "repair")
                     message = f"插件 {target} 已按确认的来源重新安装并加载。"
             except Exception as exc:
                 logger.exception("Failed to repair plugin %s", target)
@@ -1769,225 +2162,138 @@ class PluginUpdateManager(Star):
     @filter.command("重新安装插件", alias={"reinstallplugin", "reinstall"})
     async def reinstall_plugin_command(self, event: AstrMessageEvent):
         """强制重新下载并安装指定插件，不进行版本比较。"""
-        message_text = str(getattr(event, "message_str", "") or "").strip()
-        command_body = message_text.removeprefix("/").lstrip()
-        for command_name in ("重新安装插件", "reinstallplugin"):
-            if command_body.startswith(command_name):
-                command_body = command_body[len(command_name) :].strip()
-                break
-
-        arguments = command_body.split(maxsplit=2)
-        link_only = bool(arguments) and arguments[0].startswith(
+        parts = str(event.message_str or "").strip().removeprefix("/").strip().split()
+        if parts and parts[0].lower() in {
+            "重新安装插件",
+            "reinstallplugin",
+            "reinstall",
+        }:
+            parts.pop(0)
+        use_proxy = "--no-proxy" not in parts
+        parts = [part for part in parts if part != "--no-proxy"]
+        link_only = bool(parts) and parts[0].startswith(
             ("http://", "https://", "github.com/", "www.github.com/")
         )
-        if link_only:
-            custom_url = migrate_github_owner_url(arguments[0])
-            use_proxy = not any(argument == "--no-proxy" for argument in arguments[1:])
-            manager = getattr(self.context, "_star_manager", None)
-            inspect_method = getattr(manager, "inspect_plugin_repository", None)
-            if not callable(inspect_method):
-                yield event.plain_result(
-                    "当前 AstrBot 版本不支持从仓库链接读取插件信息，无法使用仅链接格式。"
-                )
-                return
+        if (
+            not parts
+            or len(parts) > (1 if link_only else 2)
+            or any(p.startswith("--") for p in parts)
+        ):
+            yield event.plain_result(
+                "用法：重新安装插件 <插件名> [仓库地址或下载链接] [--no-proxy]\n"
+                "或：重新安装插件 <仓库链接> [--no-proxy]"
+            )
+            return
+        target = "" if link_only else parts.pop(0)
+        custom_url = migrate_github_owner_url(parts[0]) if parts else ""
+        proxy = self.proxy_address if use_proxy else ""
+        yield event.plain_result("正在核对重装来源和版本，请稍候。")
+        async with self._update_lock:
             try:
-                inspect_kwargs = {"repo_url": custom_url}
-                if "proxy" in inspect.signature(inspect_method).parameters:
-                    inspect_kwargs["proxy"] = self.proxy_address if use_proxy else ""
-                remote_plugin = await inspect_method(**inspect_kwargs)
-            except Exception as exc:
-                yield event.plain_result(f"读取插件仓库信息失败：{exc}")
-                return
-            target_name = (
-                str(remote_plugin.get("name") or "").strip()
-                if isinstance(remote_plugin, dict)
-                else ""
-            )
-            if not target_name:
-                yield event.plain_result(
-                    "插件仓库缺少有效的 metadata.name，未执行重装。"
-                )
-                return
-        else:
-            parts = message_text.split(maxsplit=3)
-            target_name = parts[1].strip() if len(parts) > 1 else ""
-            custom_url = (
-                migrate_github_owner_url(parts[2])
-                if len(parts) > 2 and not parts[2].startswith("--")
-                else ""
-            )
-            use_proxy = not any(part == "--no-proxy" for part in parts[2:])
-
-        if not target_name:
-            yield event.plain_result(
-                "用法：重新安装插件 <插件名> [GitHub地址或下载URL] [--no-proxy]\n"
-                "或：重新安装插件<GitHub仓库链接> [--no-proxy]\n"
-                "例如：\n"
-                "  重新安装插件 astrbot_plugin_demo\n"
-                "  重新安装插件 astrbot_plugin_demo https://github.com/owner/repo\n"
-                "  重新安装插件 astrbot_plugin_demo https://github.com/owner/repo/tree/dev\n"
-                "  重新安装插件 astrbot_plugin_demo https://github.com/owner/repo --no-proxy\n"
-                "  重新安装插件https://github.com/owner/repo/tree/dev\n"
-                "\n"
-                "不进行版本比较，直接重新下载覆盖安装。\n"
-                "仅链接格式会读取仓库 metadata.name 定位本地插件；第二个参数可以是 GitHub 仓库地址或直接下载地址（.zip）。\n"
-                "添加 --no-proxy 禁用 github_proxy 加速（默认启用）。"
-            )
-            return
-
-        logger.info(
-            f"收到用户命令 '重新安装插件 {target_name}'"
-            + (f"，指定地址：{custom_url}" if custom_url else "")
-            + f"，代理：{'启用' if use_proxy else '禁用'}"
-        )
-
-        # 在已加载插件中查找，支持大小写不敏感匹配
-        local_plugin = None
-        for plugin in self.context.get_all_stars():
-            name = str(getattr(plugin, "name", "") or "").strip()
-            if name == target_name or normalize_name(name) == normalize_name(target_name):
-                local_plugin = {
-                    "name": name,
-                    "version": str(getattr(plugin, "version", "") or "").strip(),
-                    "author": str(getattr(plugin, "author", "") or "").strip(),
-                    "repo": str(getattr(plugin, "repo", "") or "").strip(),
-                    "root_dir_name": str(
-                        getattr(plugin, "root_dir_name", "") or ""
-                    ).strip(),
-                }
-                break
-
-        if not local_plugin:
-            yield event.plain_result(f"未找到已加载的插件：{target_name}")
-            return
-
-        plugin_name = local_plugin["name"]
-        yield event.plain_result(f"正在重新安装插件 {plugin_name}，请稍候...")
-
-        update_method = self.context._star_manager.update_plugin
-        try:
-            update_parameters = inspect.signature(update_method).parameters
-        except (TypeError, ValueError):
-            update_parameters = {}
-        supports_download_url = "download_url" in update_parameters
-
-        download_url = ""
-        source_label = "仓库地址"
-        normalized_result = None
-
-        # 如果用户指定了下载地址，先尝试标准化
-        if custom_url:
-            # 尝试解析为 GitHub 仓库 URL
-            normalized_result = normalize_github_url_to_archive(custom_url)
-            if normalized_result:
-                owner, repo, archive_url = normalized_result
-                # 检查是否需要获取默认分支（用户只给了 owner/repo）
-                if "/tree/" not in custom_url and not custom_url.endswith(".zip"):
-                    # 用户给的是裸仓库地址，需要查默认分支
-                    try:
-                        timeout = aiohttp.ClientTimeout(total=15)
-                        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-                            repo_api = f"https://api.github.com/repos/{owner}/{repo}"
-                            repo_info = await self._fetch_json_cached(session, repo_api)
-                            default_branch = str(repo_info.get("default_branch") or "main").strip()
-                            # 重新生成带默认分支的归档地址
-                            archive_url = f"https://github.com/{owner}/{repo}/archive/{quote(default_branch, safe='')}.zip"
-                            source_label = f"GitHub {owner}/{repo}@{default_branch}"
-                    except Exception as exc:
-                        logger.warning(f"获取默认分支失败，使用 main：{exc}")
-                        archive_url = f"https://github.com/{owner}/{repo}/archive/main.zip"
-                        source_label = f"GitHub {owner}/{repo}@main（兜底）"
-                else:
-                    # 用户明确指定了分支或已是 .zip
-                    source_label = f"用户指定（{custom_url[:60]}...）" if len(custom_url) > 60 else "用户指定"
-
-                download_url = archive_url
-            else:
-                # 不是 GitHub 地址，当作直接下载 URL
-                parsed = urlparse(custom_url)
-                if parsed.scheme not in ("http", "https"):
-                    yield event.plain_result(
-                        f"下载地址格式错误：{custom_url}\n"
-                        "必须是 http:// 或 https:// 开头的完整 URL，或 GitHub 仓库地址。"
-                    )
-                    return
-                download_url = custom_url
-                source_label = f"直接下载（{custom_url[:50]}...）" if len(custom_url) > 50 else "直接下载"
-        else:
-            # 否则自动获取下载地址
-            timeout = aiohttp.ClientTimeout(total=30)
-            async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-                # 优先检查自定义绑定
-                bindings, _, _ = parse_custom_source_bindings(self.custom_plugin_sources)
-                if plugin_name in bindings:
-                    try:
-                        remote = await self._fetch_custom_source(session, bindings[plugin_name])
-                        download_url = remote.get("download_url", "")
-                        source_label = "自定义源"
-                    except Exception as exc:
-                        logger.warning(f"获取插件 {plugin_name} 自定义源失败：{exc}")
-                        yield event.plain_result(
-                            f"获取自定义源下载地址失败：{exc}\n将尝试使用仓库地址重新安装。"
+                await self._check_background_update()
+                if target:
+                    matches = [
+                        p
+                        for p in self.context.get_all_stars()
+                        if normalize_name(p.name) == normalize_name(target)
+                        and not getattr(p, "reserved", False)
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError("未找到唯一匹配的第三方插件")
+                    target = matches[0].name
+                with tempfile.TemporaryDirectory(dir=self._maintenance.root) as tmp:
+                    archive = None
+                    if custom_url:
+                        parsed = urlparse(
+                            custom_url
+                            if "://" in custom_url
+                            else f"https://{custom_url}"
                         )
-
-                # 未找到自定义源或获取失败时，尝试插件市场
-                if not download_url:
-                    market_data = await self._fetch_online_plugins(session)
-                    if market_data:
-                        market_index = build_market_index(market_data)
-                        match = find_market_entry(local_plugin, market_index)
-                        if match.status == "matched" and match.entry:
-                            download_url = migrate_github_owner_url(
-                                match.entry.get("download_url")
+                        github = normalize_github_url_to_archive(custom_url)
+                        if github:
+                            owner, repo, download = github
+                            if len(parsed.path.strip("/").split("/")) == 2:
+                                async with aiohttp.ClientSession(
+                                    timeout=aiohttp.ClientTimeout(total=15),
+                                    trust_env=True,
+                                ) as session:
+                                    info = await self._fetch_json_cached(
+                                        session,
+                                        f"https://api.github.com/repos/{owner}/{repo}",
+                                    )
+                                branch = str(info.get("default_branch") or "").strip()
+                                if not branch:
+                                    raise ValueError(
+                                        "无法确定默认分支，请指定分支或安装包"
+                                    )
+                                download = normalize_github_url_to_archive(
+                                    custom_url, branch
+                                )[2]
+                        elif parsed.hostname in {"github.com", "www.github.com"}:
+                            raise ValueError("无法识别 GitHub 仓库地址")
+                        else:
+                            download = custom_url
+                        archive = Path(tmp) / "reinstall.zip"
+                        # Read metadata from the same immutable bytes consumed by the installer.
+                        remote_plugin = await self._download_archive(
+                            apply_github_proxy(download, proxy), archive
+                        )
+                        remote_name = str(remote_plugin.get("name") or "").strip()
+                        if target and target != remote_name:
+                            raise ValueError("指定安装包的插件名与本地插件名不一致")
+                        target = remote_name
+                        installed = self._installed_plugin(target)
+                        candidate = {
+                            "name": target,
+                            "version": str(installed.version),
+                            "root_dir_name": installed.root_dir_name,
+                            "online_version": str(remote_plugin["version"]),
+                            "source_type": "explicit",
+                            "download_url": download,
+                        }
+                    else:
+                        result = await self.get_need_update_plugins_list(
+                            reinstall_target=target, no_proxy=not use_proxy
+                        )
+                        candidate = result.repair_candidate
+                        if not candidate:
+                            raise ValueError(
+                                self._format_check_notes(result)
+                                or "无法确认重装来源，已停止。"
                             )
-                            source_label = "插件市场"
-
-        # 执行重新安装（覆盖式）
-        try:
-            proxy_to_use = self.proxy_address if use_proxy else ""
-            update_kwargs = {"plugin_name": plugin_name, "proxy": proxy_to_use}
-            if supports_download_url and download_url:
-                # AstrBot Core 对 download_url 直接下载，不会再套用 proxy；
-                # 在交给 Core 前处理 GitHub 直链，避免绕过配置的加速地址。
-                update_kwargs["download_url"] = apply_github_proxy(
-                    download_url,
-                    proxy_to_use,
+                    candidate["proxy"] = proxy
+                    await self._perform_plugin_change(
+                        candidate, "reinstall", archive=archive
+                    )
+                    source = {
+                        "custom": "自定义源",
+                        "market": "原市场",
+                        "repository": "原仓库",
+                        "explicit": "指定地址",
+                    }[candidate["source_type"]]
+                    accelerated = apply_github_proxy(
+                        candidate.get("download_url", ""), proxy
+                    ) != candidate.get("download_url", "")
+                    mode = (
+                        "已使用代理"
+                        if accelerated
+                        else ("代理已启用" if proxy else "未使用代理")
+                    )
+                    message = f"插件 {target} 已重装并重新加载。\n来源：{source}\n代理：{mode}"
+            except Exception as exc:
+                logger.warning(
+                    "Reinstallation stopped for %s: %s", target, type(exc).__name__
                 )
-            elif custom_url and not supports_download_url:
-                yield event.plain_result(
-                    "当前 AstrBot 版本不支持指定下载地址。\n"
-                    "请升级 AstrBot 或使用不带 URL 参数的重新安装命令。"
-                )
-                return
-            else:
-                installed_repo = local_plugin["repo"]
-                repo_url = migrate_github_owner_url(installed_repo)
-                if repo_url != installed_repo:
-                    if "repo_url" not in update_parameters:
-                        yield event.plain_result("当前 AstrBot 版本无法使用改名后的 GitHub 仓库。")
-                        return
-                    update_kwargs["repo_url"] = repo_url
-
-            async with self._update_lock:
-                await update_method(**update_kwargs)
-            proxy_status = "已启用代理加速" if use_proxy and self.proxy_address else "未使用代理"
-            yield event.plain_result(
-                f"插件 {plugin_name} 重新安装成功（覆盖式）。\n"
-                f"来源：{source_label}\n"
-                f"代理：{proxy_status}"
-            ).use_t2i(False)
-        except Exception as exc:
-            logger.error(f"重新安装插件 {plugin_name} 失败：{traceback.format_exc()}")
-            yield event.plain_result(f"重新安装插件 {plugin_name} 失败：{exc}")
-
+                message = f"重新安装失败：{exc}"
+        yield event.plain_result(
+            truncate_text(message, MAX_STATUS_MESSAGE_CHARS)
+        ).use_t2i(False)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("清除插件数据", alias={"clearplugindata", "clearplugin"})
     async def clear_plugin_data_command(self, event: AstrMessageEvent):
         """清除指定插件的 AstrBot 持久化数据，并重新加载插件。"""
-        parts = str(getattr(event, "message_str", "") or "").strip().split(
-            maxsplit=2
-        )
+        parts = str(getattr(event, "message_str", "") or "").strip().split(maxsplit=2)
         if len(parts) < 2 or not parts[1].strip():
             yield event.plain_result(
                 "用法：清除插件数据 <插件名> --confirm\n"
@@ -2032,14 +2338,15 @@ class PluginUpdateManager(Star):
         if normalize_name(plugin_name) == normalize_name(PLUGIN_NAME):
             yield event.plain_result("不能清除本插件自身的数据，未执行任何删除操作。")
             return
-        if (
-            root_dir_name in {".", ".."}
-            or any(char in root_dir_name for char in ("/", "\\", ":"))
+        if root_dir_name in {".", ".."} or any(
+            char in root_dir_name for char in ("/", "\\", ":")
         ):
             yield event.plain_result("目标插件目录名不安全，未执行任何删除操作。")
             return
         if bool(getattr(target, "reserved", False)):
-            yield event.plain_result("不能清除 AstrBot 保留插件的数据，未执行任何删除操作。")
+            yield event.plain_result(
+                "不能清除 AstrBot 保留插件的数据，未执行任何删除操作。"
+            )
             return
 
         manager = getattr(self.context, "_star_manager", None)
@@ -2070,7 +2377,9 @@ class PluginUpdateManager(Star):
             return
 
         if self._update_lock.locked():
-            yield event.plain_result("已有一次插件更新、安装或数据清理正在执行，请稍后再试。")
+            yield event.plain_result(
+                "已有一次插件更新、安装或数据清理正在执行，请稍后再试。"
+            )
             return
 
         yield event.plain_result(
@@ -2078,14 +2387,49 @@ class PluginUpdateManager(Star):
         )
         async with self._update_lock:
             try:
-                await cleanup_method(
-                    root_dir_name=root_dir_name,
-                    plugin_label=plugin_name,
-                    plugin_id=str(getattr(target, "plugin_id", "") or "") or None,
-                    delete_config=False,
-                    delete_data=True,
+                await self._check_background_update()
+                if self.context.get_registered_star(plugin_name) is not target:
+                    raise RuntimeError("插件状态已变化，未清理数据，请重新确认")
+                active = bool(getattr(target, "activated", True))
+                plugin_id = str(getattr(target, "plugin_id", "") or "") or None
+                base = Path(manager.plugin_store_path).parent.resolve(strict=True)
+                directories = [
+                    base / key / root_dir_name
+                    for key in ("plugin_data", "plugins_data")
+                ]
+                if any(
+                    path.is_symlink() or path.resolve() != path for path in directories
+                ):
+                    raise RuntimeError("数据目录包含链接，已取消清理")
+                if active:
+                    if not all(
+                        callable(getattr(manager, op, None))
+                        for op in ("turn_off_plugin", "turn_on_plugin")
+                    ):
+                        raise RuntimeError("框架不支持先停用再清理，未执行删除")
+                    await manager.turn_off_plugin(plugin_name)
+                try:
+                    if getattr(target, "activated", False):
+                        raise RuntimeError("插件未停用，已取消清理")
+                    await cleanup_method(
+                        root_dir_name=root_dir_name,
+                        plugin_label=plugin_name,
+                        plugin_id=plugin_id,
+                        delete_config=False,
+                        delete_data=True,
+                    )
+                    if any(path.exists() for path in directories):
+                        raise RuntimeError("插件文件数据未清除，请查看框架日志")
+                    if plugin_id and await sp.range_get_async("plugin", plugin_id):
+                        raise RuntimeError("插件 KV 数据未清除，请查看框架日志")
+                finally:
+                    if active:
+                        await manager.turn_on_plugin(plugin_name)
+                reload_result = (
+                    True
+                    if active
+                    else await reload_method(specified_plugin_name=plugin_name)
                 )
-                reload_result = await reload_method(specified_plugin_name=plugin_name)
                 reload_ok = (
                     bool(reload_result[0])
                     if isinstance(reload_result, tuple) and reload_result
@@ -2106,14 +2450,15 @@ class PluginUpdateManager(Star):
                     f"插件「{plugin_name}」的 AstrBot 持久化数据清理已执行，用户配置文件未删除，插件已重载。"
                 ).use_t2i(False)
             except Exception as exc:
-                logger.error(f"清除插件 {plugin_name} 数据失败：{traceback.format_exc()}")
+                logger.error(
+                    f"清除插件 {plugin_name} 数据失败：{traceback.format_exc()}"
+                )
                 yield event.plain_result(
                     f"清除插件「{plugin_name}」数据或重载失败：{exc}\n"
                     "未执行配置文件删除，请手动检查插件状态。"
                 )
 
-
-# ===== 管理命令：AstrBot 框架 =====
+    # ===== 管理命令：AstrBot 框架 =====
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command(
         "检查astrbot更新",
@@ -2154,7 +2499,9 @@ class PluginUpdateManager(Star):
                 return
 
         if not update_info.get("has_new_version"):
-            yield event.plain_result(f"AstrBot 当前为 {current_version}，已经是最新版本。")
+            yield event.plain_result(
+                f"AstrBot 当前为 {current_version}，已经是最新版本。"
+            )
             return
 
         message = str(update_info.get("message") or "")
@@ -2187,7 +2534,9 @@ class PluginUpdateManager(Star):
             NodesCls = getattr(Comp, "Nodes", None)
             if NodeCls and NodesCls:
                 try:
-                    forward_result_text = result_text.replace(displayed_notes, notes)
+                    forward_result_text = truncate_text(
+                        result_text, MAX_TOTAL_CHANGELOG_CHARS
+                    )
                     nodes = [
                         NodeCls(
                             uin="0",
@@ -2198,9 +2547,12 @@ class PluginUpdateManager(Star):
                     yield event.chain_result([NodesCls(nodes=nodes)]).use_t2i(False)
                     return
                 except Exception as exc:
-                    logger.warning(f"构造 AstrBot 更新日志合并转发失败，降级为文本：{exc}")
-        yield event.plain_result(result_text).use_t2i(False)
-
+                    logger.warning(
+                        f"构造 AstrBot 更新日志合并转发失败，降级为文本：{exc}"
+                    )
+        yield event.plain_result(
+            truncate_text(result_text, MAX_TOTAL_CHANGELOG_CHARS)
+        ).use_t2i(False)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command(
@@ -2220,9 +2572,11 @@ class PluginUpdateManager(Star):
         yield event.plain_result("正在检查 AstrBot 框架更新，请稍候...")
         async with self._update_lock:
             try:
-                result_message, need_to_restart, changelog = (
-                    await self._perform_astrbot_update()
-                )
+                (
+                    result_message,
+                    need_to_restart,
+                    changelog,
+                ) = await self._perform_astrbot_update()
             except Exception as exc:
                 logger.error(f"更新 AstrBot 框架失败：{traceback.format_exc()}")
                 yield event.plain_result(f"更新 AstrBot 框架失败：{exc}")
@@ -2234,22 +2588,26 @@ class PluginUpdateManager(Star):
 
         if changelog:
             await self._send_astrbot_changelog(changelog)
-        await self._save_pending_restart(event.unified_msg_origin)
-        error_message = await self.restart_command(notify_admin=False)
-        if error_message:
-            self._clear_pending_restart()
-            yield event.plain_result(error_message)
-            return
+        async with self._update_lock:
+            await self._save_pending_restart(event.unified_msg_origin)
+            error_message = await self.restart_command(notify_admin=False)
+            if error_message:
+                self._clear_pending_restart()
+                yield event.plain_result(error_message)
+                return
         yield event.plain_result("AstrBot 更新完成，正在重启；启动完成后将发送回告。")
-
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("重启astrbot", alias={"restartastrbot", "astrbotrestart"})
     async def restart_astrbot_command(self, event: AstrMessageEvent):
         logger.info("收到用户命令 '重启astrbot'。")
+        if self._update_lock.locked():
+            yield event.plain_result("更新管理任务运行中，暂时不能重启。")
+            return
         yield event.plain_result("正在重启，请稍候...")
-        await self._save_pending_restart(event.unified_msg_origin)
-        error_message = await self.restart_command(notify_admin=False)
-        if error_message:
-            self._clear_pending_restart()
-            yield event.plain_result(error_message)
+        async with self._update_lock:
+            await self._save_pending_restart(event.unified_msg_origin)
+            error_message = await self.restart_command(notify_admin=False)
+            if error_message:
+                self._clear_pending_restart()
+                yield event.plain_result(error_message)

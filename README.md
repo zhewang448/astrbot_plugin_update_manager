@@ -1,6 +1,8 @@
-# AstrBot 插件更新管理器 v2.8.4
+# AstrBot 插件更新管理器 v3.0.0
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
+
+[下载 v3.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.0.0)
 
 ## 访问统计
 
@@ -35,9 +37,65 @@
 
 ## 安装
 
-可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并放入 AstrBot 的 `data/plugins` 目录。正式版本来自 `main`，`test` 分支保留测试。
+可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并在 WebUI 导入。手动部署时，请将 ZIP 内完整的插件目录解压到 AstrBot 的 `data/plugins/` 下。正式版本来自 `main`，`test` 分支保留测试。
 
-依赖 APScheduler；AstrBot 安装插件时会根据 `requirements.txt` 自动处理。
+依赖 APScheduler、PyYAML 和 packaging，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。
+
+## 从 2.x 升级
+
+1. 先备份配置和插件数据。升级后以管理员身份发送 `插件更新计划`，核对目标版本、来源和被跳过的原因。这一步只检查，不安装。
+2. 先选一个插件试用。发送 `备份插件 插件名` 和 `插件备份列表 插件名`，确认有可用的备份 ID，再在管理页勾选更新。
+3. 遇到问题时，先查看 `插件更新历史`。需要恢复时发送 `插件回滚 插件名 备份ID`。回滚成功后可用 `锁定插件 插件名` 避免下一次定时更新再次升级。
+
+**恢复范围**仅限插件安装目录。独立配置、数据库、插件数据目录和 Python 依赖需另行备份。管理页更新后请按提示手动重启 AstrBot。
+
+## 管理页面外观
+
+在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
+
+默认跟随 AstrBot。点击「可更新」「已阻止」或「已锁定」可筛选列表。桌面端悬停在操作图标上可查看名称，手机端直接显示操作文字。
+
+<details>
+<summary>查看管理页截图（示例数据）</summary>
+
+**浅色更新计划**
+
+![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-light.png)
+
+**深色更新计划**
+
+![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-dark.png)
+
+</details>
+
+## 插件更新管理页
+
+在已登录的 AstrBot Dashboard 中打开本插件的「插件更新管理」页面。如当前框架没有提供插件页面入口，可以使用下方管理员命令。
+
+1. 点击「检查更新」，按名称、插件 ID、仓库或状态筛选。在「日志」中可对比本地与目标 GitHub 仓库的变更记录。未声明版本要求的插件仍需人工核对依赖。
+2. 勾选需要更新的插件，确认当前版本与目标版本。执行前会再次核对已选条目的来源、版本和提交。其他标签页重新检查、来源变动或版本变化时需重新确认。
+3. 选中更新会重载目标插件。**管理页不会自动重启 AstrBot**，即使开启了 `restart_mode` 也需按提示手动重启。
+4. 可在页面备份、恢复或锁定插件，查看历史记录。失败项的「重新检查」会刷新并定位该插件，仍需确认才会安装。
+
+### 版本保护与恢复
+
+```text
+插件更新计划
+锁定插件 astrbot_plugin_demo
+查看锁定插件
+解除锁定 astrbot_plugin_demo
+备份插件 astrbot_plugin_demo
+插件备份列表 astrbot_plugin_demo
+插件回滚 astrbot_plugin_demo v1.2.0
+插件更新历史
+重试更新 astrbot_plugin_demo
+```
+
+- 版本锁定在本插件内生效。可选版本必须与当前安装版本相同。锁定后拒绝更新、重装、修复和回滚，仍可备份。通过其他管理工具或文件系统直接安装不受此锁控制。回滚后如需保持该版本，请再锁定。
+- 本插件更新或重装已加载插件前会备份安装目录。备份失败则停止本次更新。安装失败时先由框架恢复，必要时再尝试用备份恢复。加载失败项的修复使用框架自身的临时备份机制。
+- 备份位于 `data/plugin_data/astrbot_plugin_update_manager/backups/`，索引、锁定记录和最近 200 条历史位于同目录上一级的 `maintenance.json`。`plugin_updates.backup_keep_count` 默认每个插件保留 3 份，可设 1–20。恢复前校验 SHA-256、插件名、版本和安装目录。回滚失败时会暂时保留两份备份，以便再次恢复。
+- 备份只覆盖插件安装目录，跳过 Git 与常用缓存。安装目录内自行保存的文件也会一并恢复，请妥善保护备份。不会还原独立配置、`plugin_data`、KV、外部数据库和 Python 依赖，重要数据请另行备份。包含链接、缺少可恢复元数据或磁盘版本与加载版本不一致时会停止备份。
+- `插件更新历史` 显示最近 20 条。`重试更新` 只重查最近一次变更为失败更新的插件，按当前来源、版本锁及名单策略执行，不会重放旧下载链接。
 
 ## 指令
 
@@ -46,13 +104,21 @@
 | `更新管理帮助` | `updatemanagerhelp` | 返回全部指令的分类帮助 | 管理员 |
 | **插件更新** |  |  |  |
 | `更新所有插件` | `updateallplugins`、`updateplugins`、`更新全部插件` | 检查并更新所有符合条件的插件 | 管理员 |
-| `检查插件更新` | `checkpluginupdates`、`checkplugins` | 只检查可用更新，不执行更新 | 管理员 |
+| `检查插件更新` | `checkpluginupdates`、`checkplugins`、`插件更新计划` | 只检查可用更新，不执行更新 | 管理员 |
 | `修复插件 <插件目录名>` | `repairplugin` | 按确认的来源重新安装加载失败的插件 | 管理员 |
 | `测试插件管理日志` | `testpluginchangelog`、`测试插件日志`、`测试插件更新日志` | 直接返回最多 5 个本机插件的测试汇报和最近 CHANGELOG | 管理员 |
+| `插件更新历史` |  | 查看近期操作及结果 | 管理员 |
+| `重试更新 [插件名]` |  | 重查并更新失败项，可限定单个插件 | 管理员 |
 | **插件维护** |  |  |  |
+| `锁定插件 <插件名> [版本]` |  | 保护当前版本 | 管理员 |
+| `解除锁定 <插件名>` |  | 恢复允许更新 | 管理员 |
+| `查看锁定插件` |  | 列出锁定的版本 | 管理员 |
+| `备份插件 <插件名>` |  | 备份已安装源码 | 管理员 |
+| `插件备份列表 [插件名]` |  | 查询备份时间、版本和 ID | 管理员 |
+| `插件回滚 <插件名> [版本或备份 ID]` |  | 恢复指定备份，默认恢复最近一次 | 管理员 |
 | `安装插件 <链接>` | `installplugin`、`plugininstall` | 调用 AstrBot 原生接口安装并加载插件 | 管理员 |
 | `重新安装插件 <插件名> [地址] [--no-proxy]` | `reinstallplugin`、`reinstall` | 覆盖式重新下载安装指定插件，不进行版本比较 | 管理员 |
-| `重新安装插件<仓库链接> [--no-proxy]` | `reinstallplugin`、`reinstall` | 从仓库 metadata.name 定位插件并覆盖重装 | 管理员 |
+| `重新安装插件 <仓库链接> [--no-proxy]` | `reinstallplugin`、`reinstall` | 从仓库 metadata.name 定位插件并覆盖重装 | 管理员 |
 | `清除插件数据 <插件名> --confirm` | `clearplugindata`、`clearplugin` | 清除插件持久化文件和 KV 数据并重载插件，不删除用户配置 | 管理员 |
 | **AstrBot 框架** |  |  |  |
 | `检查astrbot更新` | `checkastrbotupdates`、`checkastrbot`、`检查AstrBot更新` | 检查 AstrBot 框架更新并显示目标版本的更新日志 | 管理员 |
@@ -68,7 +134,7 @@
 
 框架更新复用本机 AstrBot Dashboard 的原生更新服务：先下载并校验 WebUI 与核心包，再更新 `requirements.txt` 依赖。插件持续查询该服务的进度；任务成功后才发起重启，并在框架再次启动后向原会话发送完成回告。`framework_updates.send_changelog_to_admin` 开启时，更新成功会将对应 AstrBot 发布版本的更新日志发送到 `notifications.admin_sid_list`。
 
-`更新astrbot` 会先检查可用更新；当前版本已是最新时直接返回结果，不会启动更新任务。`astrbot_include_prerelease` 默认关闭，开启后会把高于当前版本的预发布版本纳入检查，并使用选中的版本标签更新。框架更新日志会限制在 6000 字内；超过 `astrbot_changelog_forward_threshold`（默认 100 字）时，`检查astrbot更新` 使用合并转发消息回复，`更新astrbot` 和定时框架更新则以合并转发通知管理员。`更新所有插件` 保持只更新插件，不会隐式更新 AstrBot 框架。关闭 `astrbot_update_enabled` 后，框架检查、手动更新与定时框架更新都会停止，但 `重启astrbot` 仍可使用。框架更新不支持的启动模式或 Desktop 托管后端会直接返回 AstrBot 原生的状态说明。
+`更新astrbot` 会先检查可用更新；当前版本已是最新时直接返回结果，不会启动更新任务。`framework_updates.include_prerelease` 默认关闭，开启后会把高于当前版本的预发布版本纳入检查，并使用选中的版本标签更新。框架更新日志会限制在 6000 字内；超过 `framework_updates.changelog_forward_threshold`（默认 100 字）时，`检查astrbot更新` 使用合并转发消息回复，`更新astrbot` 和定时框架更新则以合并转发通知管理员。`更新所有插件` 保持只更新插件，不会隐式更新 AstrBot 框架。关闭 `framework_updates.enabled` 后，框架检查、手动更新与定时框架更新都会停止，但 `重启astrbot` 仍可使用。框架更新不支持的启动模式或 Desktop 托管后端会直接返回 AstrBot 原生的状态说明。
 
 ### 安装插件
 
@@ -76,7 +142,7 @@
 安装插件 https://github.com/owner/repo
 ```
 
-该命令直接调用 AstrBot 的原生插件管理器，由 AstrBot 负责仓库解析、下载、元数据校验、依赖安装和加载。链接格式与当前 AstrBot 版本支持的插件仓库格式一致。
+该命令通过 AstrBot 原生接口暂存仓库并核对元数据，只允许安装新插件。已安装的同名插件需通过重装或修复命令处理。链接格式与当前 AstrBot 版本支持的插件仓库格式一致。
 
 AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginKVStoreMixin` 的 `get_kv_data`、`put_kv_data`、`delete_kv_data`，文件数据位于 `data/plugin_data/<插件目录>`。原生 `uninstall_plugin(plugin_name, delete_config=False, delete_data=True)` 在卸载插件时可清理其文件数据和 KV 数据，同时保留插件配置文件；目前没有“保留插件、仅清理其他插件数据”的独立公开接口。本插件安装命令不会清理任何已有数据。
 
@@ -89,7 +155,7 @@ AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginK
 清除插件数据 astrbot_plugin_demo --confirm
 ```
 
-确认后复用 AstrBot 的内部清理流程，只传入 `delete_config=False` 和 `delete_data=True`，然后仅重载目标插件。AstrBot 的配置文件不会删除，但插件数据目录和 KV 可能含有用户录入内容，清除后不可恢复；框架未管理的其他路径不会处理。命令拒绝清理本插件、AstrBot 保留插件和不安全目录名；若清理目录仍存在或重载失败，会明确报告，不会宣称操作成功。
+确认后先停用仍在运行的插件，调用 AstrBot 内部清理流程，设置 `delete_config=False` 和 `delete_data=True`。检查文件目录及已知插件 ID 的 KV 后恢复原启用状态。AstrBot 的配置文件不会删除，但插件数据目录和 KV 可能含有用户录入内容，清除后不可恢复；框架未管理的其他路径不会处理。命令拒绝清理本插件、AstrBot 保留插件和不安全目录名；若清理目录仍存在或重载失败，会明确报告，不会宣称操作成功。
 
 ### 重新安装插件
 
@@ -101,7 +167,7 @@ AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginK
 重新安装插件 astrbot_plugin_demo
 ```
 
-不带地址时，按「自定义源绑定 → 插件市场」的顺序自动查找下载地址。命令中指定的仓库、分支或下载链接只用于当次重装。若要让后续检查持续使用同一分支，请绑定[自定义更新源](#自定义更新源)。
+不带地址时使用日常更新的同一套来源规则。自定义源错误、身份冲突或原市场无法确认时会停止，避免装错同名插件。命令中指定的仓库、分支或下载链接只用于当次重装。若要让后续检查持续使用同一分支，请绑定[自定义更新源](#自定义更新源)。
 
 **指定 GitHub 仓库或分支**：
 
@@ -114,10 +180,10 @@ AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginK
 **仅提供仓库链接**：
 
 ```
-重新安装插件https://github.com/zhewang448/astrbot_plugin_update_manager/tree/test
+重新安装插件 https://github.com/owner/repo/tree/test
 ```
 
-该形式会先调用 AstrBot 原生仓库检查接口，读取远端 `metadata.yaml` 或 `metadata.yml` 中的 `name`，精确定位同名的已加载插件后重装；不会根据仓库名猜测插件名。
+命令和仓库地址之间请加空格。插件从实际下载的 ZIP 包读取 `metadata.yaml` 或 `metadata.yml` 的 `name`，仅重装唯一匹配的已加载插件。指定名称时也必须与包内名称一致。
 
 - 只给仓库地址时，自动查询并使用默认分支（通常是 `main`）
 - 给 `/tree/分支名` 时，使用指定分支
@@ -127,6 +193,9 @@ AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginK
 
 ```
 重新安装插件 astrbot_plugin_demo https://github.com/owner/repo/archive/v1.0.0.zip
+重新安装插件 astrbot_plugin_demo https://github.com/owner/repo/releases/tag/v1.0.0
+重新安装插件 astrbot_plugin_demo https://github.com/owner/repo/commit/abcdef123456
+重新安装插件 astrbot_plugin_demo https://github.com/owner/repo/releases/download/v1.0.0/plugin.zip
 ```
 
 **禁用代理加速**：
@@ -141,7 +210,13 @@ AstrBot 的插件持久化数据不属于用户配置：插件可使用 `PluginK
 
 - 支持 GitHub 仓库地址自动转换，不限于 `.zip` 结尾的直接下载地址
 - 未指定分支时自动使用仓库的默认分支（通过 GitHub API 查询）
-- 旧版 AstrBot 不支持按固定地址安装时，该指令会明确提示
+- 标签页和提交链接转为对应源码包。直接指定 Release ZIP 资产时保留原下载地址。单个直链下载上限为 256 MiB
+
+## 自动维护时段
+
+`plugin_updates.maintenance_window` 同时约束插件与框架的定时更新。使用主机本地时间，如 `23:00-02:00`，包含起点，不包含终点。留空表示随时允许，格式无效或起止相同则只检查不安装。时段外不会补排任务，请将检查时间设在允许的时段内。管理员手动命令和页面操作不受时段限制。
+
+同时触发的定时任务会排队执行，完成后合并重启请求。框架更新等待超时会保留 Dashboard 任务记录。再次修改插件、更新框架或重启前会先确认该任务结束，无法确认时请查看 Dashboard 进度。
 
 ## 插件更新定时
 
@@ -185,7 +260,7 @@ AstrBot 启动后按“插件更新”配置组中的时间表检查插件更新
 | `framework_updates` | AstrBot 框架总开关、定时检查、自动更新和发布日志设置 |
 | `notifications` | 管理员会话和更新汇报字段 |
 | `network` | GitHub 代理与 API Token |
-| `debug` | 测试模式 |
+| `debug` | 测试模式将检查摘要写入插件数据目录的 `last_check.json`，不保存完整市场清单或下载链接 |
 
 黑名单优先于白名单。如果需要持续跟踪某个插件的测试分支，请为该插件绑定自定义更新源。希望跳过检查和自动更新的插件可加入黑名单。
 
@@ -199,9 +274,9 @@ AstrBot 启动后按“插件更新”配置组中的时间表检查插件更新
 
 ### 测试更新通知
 
-发送 `测试插件管理日志` 会在当前会话直接返回最多 5 个本机已加载插件的模拟更新检查汇报，并以合并转发形式返回各插件最近的 CHANGELOG 小节。`astrbot_update_enabled` 开启时，还会附加 Dashboard 返回的最近一次 AstrBot 发布日志。该指令不检查、不下载也不更新任何插件。
+发送 `测试插件管理日志` 会在当前会话直接返回最多 5 个本机已加载插件的模拟更新检查汇报，并以合并转发形式返回各插件最近的 CHANGELOG 小节。`framework_updates.enabled` 开启时，还会附加 Dashboard 返回的最近一次 AstrBot 发布日志。该指令不检查、不下载也不更新任何插件。
 
-合并转发模式会保留完整的插件和 AstrBot 更新日志；仅在平台不支持合并转发、降级为普通文本消息时才会按总长度限制截断。
+框架日志与更新通知的合并转发节点最多 6000 字。部分管理员收不到合并转发时，仅向失败的会话补发有长度限制的普通文本。
 
 ## 自定义更新源
 
@@ -209,7 +284,9 @@ AstrBot 启动后按“插件更新”配置组中的时间表检查插件更新
 
 1. 搜索并选择一个已安装插件。
 2. 填写标准 GitHub 仓库地址，例如 `https://github.com/owner/repo`。
-3. 分支可留空，插件会自动读取仓库默认分支；也可指定固定分支。
+3. 选择更新通道。`branch` 使用默认或指定分支，`release` 跟踪 GitHub 最新正式 Release 对应的源码提交，`test` 跟踪名为 `test` 的分支。只有 `branch` 使用分支输入框。通道检查仍依据元数据版本号，同版本改动可手动重装。
+
+检查会根据市场或远端元数据中的 `astrbot_version`、`requires_python`、`python_version` 核对当前环境。版本范围请使用如 `>=4.29,<5` 的写法。缺少约束时只能在实际安装阶段进一步核对，无法预判依赖冲突或插件运行时错误。
 
 ### GitHub API 说明
 
@@ -249,7 +326,7 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 ## 注意事项
 
 - 自动更新会修改插件文件。重要插件建议先备份。
-- 市场或自定义源提供固定安装包地址时，新版 AstrBot 会优先下载该安装包，此时 `network.github_proxy` 不参与该安装包下载。
+- `network.github_proxy` 仅作为 GitHub 下载加速前缀。仅使用可信来源，避免将签名链接发往不可信代理。
 - GitHub API 出现 `403 rate limit exceeded` 时，在配置页填写 `network.github_token` 后重载插件；Token 仅用于 GitHub API 请求，不会写入日志。
 - 插件市场不可访问时会明确提示；已成功检查到的自定义源更新仍可继续执行。
 - 插件版本无法比较、市场不存在或匹配有歧义时，会跳过该插件并在结果中说明。
@@ -261,3 +338,11 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 
 重启功能参考并移植自 [Zhalstar](https://github.com/Zhalstar) 的
 [`astrbot_plugin_restart`](https://github.com/Zhalstar/astrbot_plugin_restart) 项目。感谢原作者的开源贡献。
+
+## 本地验证与发布
+
+在 `test` 分支安装 `requirements.txt` 和工作流列出的测试依赖，执行 `python -m pytest -q tests`。运行 `python -m playwright install chromium` 后，用 `python tests/check_dashboard.py ./dist/screens` 检查桌面和手机布局。页面测试使用模拟数据，不连接机器人。
+
+`python .github/package.py dist` 从当前 Git 提交构建插件安装包并生成 SHA-256 校验文件，未提交的修改不会打包。安装包不含测试和 GitHub 工作流。
+
+推送到 `test` 或 `main` 时，GitHub Actions 会验证 Python 3.10 和 3.13。发布前保持两个分支除 `tests/` 外的文件一致，`main` 不保留测试目录。只有在 `main` 手动运行 **Verify plugin** 并勾选 **publish**，工作流才会在验证通过后创建新标签和 GitHub Release。已有标签不会被覆盖。

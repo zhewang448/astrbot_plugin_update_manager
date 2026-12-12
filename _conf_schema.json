@@ -11,7 +11,9 @@
       "auto_update": {"description": "定时发现更新后自动更新", "type": "bool", "hint": "关闭后只检查并通知，不更新插件或触发重启。", "default": true},
       "restart_mode": {"description": "插件更新成功后重启", "type": "bool", "hint": "定时或手动更新成功后是否重启 AstrBot。", "default": false},
       "send_changelog_to_admin": {"description": "更新成功后发送日志", "type": "bool", "hint": "向管理员发送插件 CHANGELOG；仅发送存在日志的插件。", "default": false},
-      "custom_plugin_sources": {"description": "自定义 GitHub 更新源", "type": "template_list", "hint": "为未上架插件绑定 GitHub 仓库；绑定后优先使用自定义源。", "default": [], "templates": {"github_metadata": {"name": "GitHub metadata.yaml", "hint": "从仓库读取 metadata.yaml 或 metadata.yml 中的版本。", "display_item": "repo", "items": {"plugin": {"description": "本地插件", "type": "list", "options": [], "labels": [], "hint": "搜索并选择一个已安装插件。", "default": []}, "repo": {"description": "GitHub 仓库", "type": "string", "hint": "格式：https://github.com/owner/repo。", "default": ""}, "branch": {"description": "分支", "type": "string", "hint": "留空则使用仓库默认分支。", "default": ""}}}}},
+      "backup_keep_count": {"description": "每个插件保留的源码备份数量", "type": "int", "hint": "范围 1–20，不会回滚用户数据和依赖。", "default": 3},
+      "maintenance_window": {"description": "定时更新维护时段", "type": "string", "hint": "主机本地时间 HH:MM-HH:MM，支持跨午夜。留空不限时，时段外插件和框架任务只检查并通知。", "default": ""},
+      "custom_plugin_sources": {"description": "自定义 GitHub 更新源", "type": "template_list", "hint": "为未上架插件绑定 GitHub 仓库；绑定后优先使用自定义源。", "default": [], "templates": {"github_metadata": {"name": "GitHub metadata.yaml", "hint": "从仓库读取 metadata.yaml 或 metadata.yml 中的版本。", "display_item": "repo", "items": {"plugin": {"description": "本地插件", "type": "list", "options": [], "labels": [], "hint": "搜索并选择一个已安装插件。", "default": []}, "repo": {"description": "GitHub 仓库", "type": "string", "hint": "格式：https://github.com/owner/repo。", "default": ""}, "channel": {"description": "更新通道", "type": "string", "options": ["branch", "release", "test"], "labels": ["默认或指定分支", "最新正式 Release", "测试分支 test"], "default": "branch"}, "branch": {"description": "分支", "type": "string", "hint": "仅分支通道有效，留空使用仓库默认分支。", "default": ""}}}}},
       "white_plugin_list": {"description": "白名单插件", "type": "list", "options": [], "labels": [], "hint": "非空时只检查选中的插件。", "default": []},
       "black_plugin_list": {"description": "黑名单插件", "type": "list", "options": [], "labels": [], "hint": "跳过选中的插件；黑名单优先于白名单。", "default": []}
     }
@@ -52,7 +54,7 @@
   "debug": {
     "description": "调试",
     "type": "object",
-    "items": {"test_mode": {"description": "测试模式", "type": "bool", "hint": "在插件目录输出本地插件、市场数据和匹配结果。", "default": false}}
+    "items": {"test_mode": {"description": "测试模式", "type": "bool", "hint": "在插件数据目录保存 last_check.json 检查摘要，不写入下载地址或完整市场数据。", "default": false}}
   },
   "schedule_mode": {"type": "string", "default": "interval", "invisible": true},
   "interval_hours": {"type": "float", "default": 24, "invisible": true},

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>插件更新管理</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./theme.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>插件更新管理</h1>
+          <p id="stamp">读取本机安装记录…</p>
+        </div>
+        <div class="actions">
+          <div id="appearance"></div>
+          <button data-act="reload" title="刷新列表" aria-label="刷新列表">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 10a8 8 0 1 0-2.3 7.7M20 4v6h-6" />
+            </svg></button
+          ><button data-act="check" class="primary">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 1 1 1h14q1 0 1-1v-4"
+              /></svg
+            >检查更新
+          </button>
+        </div>
+      </header>
+      <nav aria-label="管理功能">
+        <button data-view="home">已安装</button
+        ><button data-view="backups">备份与回滚</button
+        ><button data-view="locks">版本锁定</button
+        ><button data-view="history">操作记录</button>
+      </nav>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="content"></section>
+    </main>
+    <dialog id="dialog">
+      <h2></h2>
+      <div id="details"></div>
+      <form method="dialog" class="actions">
+        <button id="cancel" value="cancel" autofocus>取消</button
+        ><button class="primary" value="ok" id="confirm">确认</button>
+      </form>
+    </dialog>
+    <script type="module" src="./theme.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

@@ -2,6 +2,8 @@
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
 
+[下载 v3.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.0.0)
+
 ## 访问统计
 
 <div align="center">
@@ -35,9 +37,36 @@
 
 ## 安装
 
-可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并放入 AstrBot 的 `data/plugins` 目录。正式版本来自 `main`，`test` 分支保留测试。
+可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并在 WebUI 导入。手动部署时，请将 ZIP 内完整的插件目录解压到 AstrBot 的 `data/plugins/` 下。正式版本来自 `main`，`test` 分支保留测试。
 
 依赖 APScheduler、PyYAML 和 packaging，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。
+
+## 从 2.x 升级
+
+1. 先备份配置和插件数据。升级后以管理员身份发送 `插件更新计划`，核对目标版本、来源和被跳过的原因。这一步只检查，不安装。
+2. 先选一个插件试用。发送 `备份插件 插件名` 和 `插件备份列表 插件名`，确认有可用的备份 ID，再在管理页勾选更新。
+3. 遇到问题时，先查看 `插件更新历史`。需要恢复时发送 `插件回滚 插件名 备份ID`。回滚成功后可用 `锁定插件 插件名` 避免下一次定时更新再次升级。
+
+**恢复范围**仅限插件安装目录。独立配置、数据库、插件数据目录和 Python 依赖需另行备份。管理页更新后请按提示手动重启 AstrBot。
+
+## 管理页面外观
+
+在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
+
+默认跟随 AstrBot。点击「可更新」「已阻止」或「已锁定」可筛选列表。桌面端悬停在操作图标上可查看名称，手机端直接显示操作文字。
+
+<details>
+<summary>查看管理页截图（示例数据）</summary>
+
+**浅色更新计划**
+
+![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-light.png)
+
+**深色更新计划**
+
+![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-dark.png)
+
+</details>
 
 ## 插件更新管理页
 
@@ -309,12 +338,6 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 
 重启功能参考并移植自 [Zhalstar](https://github.com/Zhalstar) 的
 [`astrbot_plugin_restart`](https://github.com/Zhalstar/astrbot_plugin_restart) 项目。感谢原作者的开源贡献。
-
-## 管理页面外观
-
-在页面右上角点击外观图标，选择「自动」「浅色」或「深色」。自动模式优先跟随 AstrBot，无法取得面板配色时跟随设备设置。偏好按登录账号保存在插件数据目录。
-
-默认跟随 AstrBot。点击「可更新」「已阻止」或「已锁定」可筛选列表。桌面端悬停在操作图标上可查看名称，手机端直接显示操作文字。
 
 ## 本地验证与发布
 

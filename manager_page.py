@@ -23,6 +23,10 @@ from .plugin_utils import (
 class ManagerPage:
     def __init__(self, manager):
         self.manager = manager
+        self.settings_revision = uuid4().hex
+        self.repair_plan = None
+        self.framework_plan = None
+        self.source_notes = {}
         self.plan_id = ""
         self.checked = {}
         self.updates = {}
@@ -107,6 +111,14 @@ class ManagerPage:
                     "online": check.get("online_version", ""),
                     "repository": "/".join(repo) if repo else "",
                     "source": check.get("source_type", ""),
+                    "market": check.get("market_id", ""),
+                    "registered_market": (manager._markets or {}).get(
+                        entry["root_dir_name"]
+                    )
+                    or (manager._markets or {}).get(name, ""),
+                    "source_note": self.source_notes.get(name, "")
+                    if self.plan_id
+                    else "",
                     "ref": check.get("source_ref", ""),
                     "sha": str(check.get("commit_sha") or "")[:10],
                     "blocked": check.get("blocked") or "",
@@ -118,8 +130,13 @@ class ManagerPage:
                     ),
                 }
             )
+        manager.source_view(items)
         return {
             **state,
+            "failures": manager.failed_installations(),
+            "schedule": manager.schedule_view(),
+            "revision": self.settings_revision,
+            "framework_plan": self.framework_plan,
             "plan_id": self.plan_id,
             "items": items,
             "notes": self.notes,
@@ -129,6 +146,7 @@ class ManagerPage:
     async def overview(self):
         if not request.username:
             return error_response("请从已登录的管理面板打开。", status_code=403)
+        await self.manager.refresh_markets()
         return json_response(self.inventory())
 
     async def action(self):
@@ -143,7 +161,7 @@ class ManagerPage:
         if not isinstance(body, dict):
             return error_response("请求格式无效", status_code=400)
         manager = self.manager
-        if self.busy.locked() or manager._update_lock.locked():
+        if self.busy.locked() or manager._update_lock.locked() or manager._page_run:
             return error_response(
                 "另一个维护任务正在执行，请稍后刷新。", status_code=409
             )
@@ -156,7 +174,139 @@ class ManagerPage:
             }
             message = ""
             try:
-                if action == "check":
+                if action == "framework_progress":
+                    async with manager._update_lock:
+                        progress = await manager.framework_progress()
+                    return json_response(
+                        {"progress": progress, "state": self.inventory()}
+                    )
+                if action == "repair_preview":
+                    async with manager._update_lock:
+                        candidate = await manager.repair_candidate(name)
+                    token = uuid4().hex
+                    self.repair_plan = (token, candidate)
+                    repo = parse_github_repo_url(candidate.get("repository_url"))
+                    return json_response(
+                        {
+                            "id": token,
+                            "name": candidate["name"],
+                            "target": candidate.get("online_version", ""),
+                            "source": candidate["source_type"],
+                            "repository": "/".join(repo) if repo else "",
+                            "ref": candidate.get("source_ref", ""),
+                            "sha": str(candidate.get("commit_sha") or "")[:10],
+                        }
+                    )
+                if action == "settings":
+                    return json_response(
+                        {**manager.page_settings(), "revision": self.settings_revision}
+                    )
+                if action == "save_settings":
+                    if body.get("revision") != self.settings_revision:
+                        return error_response(
+                            "配置已变更，请刷新页面后再编辑。", status_code=409
+                        )
+                    if manager._scheduled_jobs:
+                        return error_response(
+                            "定时任务正在运行，请稍后保存。", status_code=409
+                        )
+                    async with manager._update_lock:
+                        manager.save_page_settings(body.get("changes"))
+                        self.settings_revision = uuid4().hex
+                        self.repair_plan = self.framework_plan = None
+                        self.plan_id = ""
+                        self.checked.clear()
+                        self.updates.clear()
+                        self.notes = ""
+                    return json_response(
+                        {
+                            "settings": {
+                                **manager.page_settings(),
+                                "revision": self.settings_revision,
+                            },
+                            "state": self.inventory(),
+                        }
+                    )
+                if action in ("schedule_pause", "schedule_run"):
+                    if body.get("revision") != self.settings_revision:
+                        return error_response(
+                            "配置已变化，请刷新后重试。", status_code=409
+                        )
+                    async with manager._update_lock:
+                        if action == "schedule_pause":
+                            manager.change_schedule(name, body.get("paused"))
+                            message = (
+                                "已暂停定时任务。"
+                                if body["paused"]
+                                else "已恢复定时任务。"
+                            )
+                        else:
+                            if body.get("confirmed") is not True:
+                                raise ValueError("请确认立即执行。")
+                            manager.run_schedule(name, body.get("will_install"))
+                            self.plan_id = ""
+                            self.checked.clear()
+                            self.updates.clear()
+                            self.notes = ""
+                            self.framework_plan = None
+                            message = "已启动一次任务。"
+                elif action == "repair":
+                    if (
+                        not self.repair_plan
+                        or body.get("id") != self.repair_plan[0]
+                        or body.get("confirmed") is not True
+                    ):
+                        raise ValueError("请先核对修复来源并确认。")
+                    expected = self.repair_plan[1]
+                    self.repair_plan = None
+                    async with manager._update_lock:
+                        candidate = await manager.repair_candidate(name)
+                        if candidate != expected:
+                            return error_response(
+                                "修复来源或版本已变化，请重新核对。", status_code=409
+                            )
+                        await manager._perform_plugin_change(candidate, "repair")
+                    self.checked.pop(candidate["name"], None)
+                    self.updates.pop(candidate["name"], None)
+                    message = f"已修复并加载 {candidate['name']}。"
+                elif action == "framework_check":
+                    self.framework_plan = None
+                    async with manager._update_lock:
+                        info = await manager.framework_check()
+                    self.framework_plan = {**info, "id": uuid4().hex}
+                    message = "已检查框架版本。"
+                elif action == "framework_update":
+                    plan = self.framework_plan
+                    if (
+                        not plan
+                        or not plan["target"]
+                        or body.get("id") != plan["id"]
+                        or body.get("confirmed") is not True
+                    ):
+                        raise ValueError("请先检查框架更新并确认目标版本。")
+                    self.framework_plan = None
+                    async with manager._update_lock:
+                        fresh = await manager.framework_check()
+                        if any(
+                            fresh[k] != plan[k]
+                            for k in ("current", "target", "prerelease")
+                        ):
+                            return error_response(
+                                "框架目标已变化，请重新检查。", status_code=409
+                            )
+                        dashboard = await manager._get_dashboard_client()
+                        await manager.start_astrbot_update(
+                            dashboard, plan["current"], plan["target"]
+                        )
+                    message = "框架更新已提交，完成后需手动重启。"
+                elif action == "delete_backup":
+                    if body.get("confirmed") is not True:
+                        raise ValueError("请确认删除备份。")
+                    async with manager._update_lock:
+                        message = manager._maintenance.delete_backups(
+                            body.get("selected")
+                        )
+                elif action == "check":
                     self.plan_id = ""
                     self.checked.clear()
                     self.updates.clear()
@@ -164,6 +314,7 @@ class ManagerPage:
                     async with manager._update_lock:
                         result = await manager.get_need_update_plugins_list()
                     self.plan_id = uuid4().hex
+                    self.source_notes = manager.source_issues(result)
                     self.checked = {
                         x["name"]: x for x in result.checked if not x.get("failed")
                     }

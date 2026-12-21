@@ -258,6 +258,77 @@ class MaintenanceStore:
             if re.fullmatch(r"[0-9a-f]{32}", row["id"]):
                 (self.backups / f"{row['id']}.zip").unlink(missing_ok=True)
 
+    def delete_backups(self, ids: list[str]) -> str:
+        """Validate the entire selection before moving any indexed archives."""
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or not all(
+                isinstance(i, str) and re.fullmatch("[0-9a-f]{32}", i) for i in ids
+            )
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("请选择有效且不重复的备份。")
+        state = self.read()
+        selected = set(ids)
+        rows = [row for row in state["backups"] if row["id"] in selected]
+        if len(rows) != len(ids) or {row["id"] for row in rows} != selected:
+            raise ValueError("备份列表已变更，请刷新后重新选择。")
+        if (
+            self.backups.is_symlink()
+            or self.backups.resolve() != self.root.resolve() / "backups"
+        ):
+            raise ValueError("备份目录无效。")
+        paths = [self.backups / f"{i}.zip" for i in ids]
+        for path in paths:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError("备份文件路径无效。")
+
+        state["backups"] = [
+            row for row in state["backups"] if row["id"] not in selected
+        ]
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        state["history"][:0] = [
+            dict(
+                time=now,
+                action="delete_backup",
+                name=row["name"],
+                version=row["version"],
+                target="",
+                ok=True,
+                message=f"移除备份 {row['id']}",
+            )
+            for row in rows
+        ]
+        del state["history"][200:]
+        # Restore the original filenames if staging or committing the index fails.
+        staged = {}
+        try:
+            for path in paths:
+                temporary = path.with_suffix(f".{uuid4().hex}.pending")
+                try:
+                    path.rename(temporary)
+                except FileNotFoundError:
+                    continue  # Also allow clearing stale index entries.
+                staged[path] = temporary
+            self.save(state)
+        except BaseException:
+            for path, temporary in staged.items():
+                temporary.rename(path)
+            raise
+        pending = 0
+        for temporary in staged.values():
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pending += 1
+        message = f"已移除 {len(rows)} 份备份。"
+        if pending:
+            message += (
+                f"有 {pending} 个文件未能清理，请检查 backups 目录中的 .pending 文件。"
+            )
+        return message
+
     def stage(self, entry: dict, destination: Path) -> None:
         """Copy a verified snapshot for AstrBot's consuming ZIP installer.
 
@@ -305,8 +376,10 @@ class MaintenanceActions:
             "locks": state["locks"],
             "history": state["history"],
             "backups": state["backups"],
+            "backup_keep_count": self._maintenance.keep if self._maintenance else 3,
             "last_check": state["last_check"],
             "maintenance_window": self.maintenance_window,
+            "framework": self.framework_view(state),
         }
 
     def _installed_plugin(self, name: str):

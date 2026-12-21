@@ -1,8 +1,8 @@
-# AstrBot 插件更新管理器 v3.0.0
+# AstrBot 插件更新管理器 v3.1.0
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
 
-[下载 v3.0.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.0.0/astrbot_plugin_update_manager-v3.0.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.0.0)
+[下载 v3.1.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.1.0/astrbot_plugin_update_manager-v3.1.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.1.0/astrbot_plugin_update_manager-v3.1.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.1.0)
 
 ## 访问统计
 
@@ -22,7 +22,7 @@
 
 - **批量检查和更新**：通过管理员命令检查并更新符合条件的已安装插件。
 - **只检查不更新**：`检查插件更新` 指令仅列出可用更新，不执行更新操作。
-- **框架更新**：可检查并更新 AstrBot 核心、WebUI 与依赖，成功后自动重启并通知管理员更新日志。
+- **框架更新**：可检查并更新 AstrBot 核心、WebUI 与依赖。管理页更新后需手动重启，定时任务和管理员更新命令保留原有重启行为。
 - **定时框架更新**：可使用独立时间表自动更新 AstrBot 框架。
 - **两种定时方式**：支持固定间隔，以及指定星期和每日时间两种调度方式。
 - **黑白名单管理**：配置页可从已安装插件中搜索并多选，控制需要更新或跳过的插件。
@@ -60,11 +60,11 @@
 
 **浅色更新计划**
 
-![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-light.png)
+![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.1.0/.github/screenshots/maintenance-1440-home-light.png)
 
 **深色更新计划**
 
-![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.0.0/.github/screenshots/maintenance-1440-home-dark.png)
+![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.1.0/.github/screenshots/maintenance-1440-home-dark.png)
 
 </details>
 
@@ -76,6 +76,21 @@
 2. 勾选需要更新的插件，确认当前版本与目标版本。执行前会再次核对已选条目的来源、版本和提交。其他标签页重新检查、来源变动或版本变化时需重新确认。
 3. 选中更新会重载目标插件。**管理页不会自动重启 AstrBot**，即使开启了 `restart_mode` 也需按提示手动重启。
 4. 可在页面备份、恢复或锁定插件，查看历史记录。失败项的「重新检查」会刷新并定位该插件，仍需确认才会安装。
+
+### 任务、异常插件、更新源与框架
+
+- **定时任务** 显示主机时间、执行周期、下次执行时间和安装策略。可以分别暂停和恢复插件、框架任务。暂停状态在重载后保留，也会暂停启动检查。「立即运行」只执行一次，遵循自动更新开关、维护时段和通知设置，执行前会提示是否可能安装更新，不会自动重启。
+- **异常插件** 按安装目录展示加载错误。点击「修复」先预览目标版本和来源，确认后重新核对并调用 AstrBot 原生修复。来源不明时可先绑定仓库。修复需要 AstrBot 4.30.2 或更高版本。
+- **更新源** 可搜索插件名、市场标识、仓库和分支。检查更新后可查看匹配结果、实际分支或 Release 标签和提交。点击「绑定仓库」或「编辑绑定」可定位到配置中的对应条目，移除并保存后恢复自动匹配。
+- **框架更新** 显示当前版本、目标版本和发布说明。确认更新时重新检查目标，后台执行期间显示进度。完成后请手动重启。关闭框架更新后仍可查看已有任务的进度和结果。
+
+### 备份清理与配置
+
+「备份与回滚」显示源码备份数量、按索引统计的总大小和每个插件的保留份数。可逐条删除或勾选多份，确认前会列出版本、时间和大小。删除不可撤销，操作记录中可查看备份 ID。调整保留数量后，下一次为该插件新建备份或成功回滚时才清理超出的旧备份。
+
+「配置」可编辑插件更新、AstrBot 框架更新、通知、网络和调试五组设置，与 AstrBot 插件配置共用同一份配置文件。可跨组编辑，统一保存或撤销。GitHub Token 只显示设置状态，留空保留原值，清除需单独确认。
+
+保存后配置立即应用，定时方式或时间变更会重新安排任务，启动检查只在下次加载时执行。保存会清空旧更新计划，请重新检查后再更新。若另一页面已保存，请先刷新再编辑。
 
 ### 版本保护与恢复
 

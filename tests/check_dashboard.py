@@ -10,7 +10,7 @@ BRIDGE = r"""
 const state={plan_id:'current',items:[
 ['明日方舟角色语音','mrfz','3.8.3','4.0.0','release'],
 ['罗德岛行动终端','ark_calendar','1.4.1','2.0.0','repository'],
-['插件更新管理器','update_manager','3.0.0','3.0.0','market'],
+['插件更新管理器','update_manager','3.1.0','3.1.0','market'],
 ['定时提醒','reminder','1.9.1','2.0.0','repository','需要更高版本的 AstrBot'],
 ['图片工具箱','toolbox','1.7.1','1.7.1','market'],
 ['音乐点播','music','2.1.0','2.1.0','custom']

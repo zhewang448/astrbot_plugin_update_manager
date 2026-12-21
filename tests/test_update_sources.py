@@ -7,6 +7,10 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+# Keep the scheduler and lazily loaded trigger classes in the same module cache
+# when the AstrBot stubs below temporarily replace sys.modules.
+import apscheduler.schedulers.asyncio  # noqa: F401
+
 
 def load_plugin():
     package_name = "_update_manager_under_test"

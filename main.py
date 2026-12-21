@@ -30,6 +30,8 @@ from .maintenance import (
     compatibility_error,
     in_window,
 )
+from .page_settings import PageSettings
+from .page_operations import PageOperations
 from .plugin_utils import (
     BoundedCache,
     CustomSourceBinding,
@@ -99,9 +101,9 @@ class UpdateCheckResult:
     PLUGIN_NAME,
     "bushikq",
     "检查、备份、更新与回滚 AstrBot 插件，支持定时维护和框架更新",
-    "3.0.0",
+    "3.1.0",
 )
-class PluginUpdateManager(MaintenanceActions, Star):
+class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star):
     _maintenance: MaintenanceStore | None = None
     maintenance_window = ""
     _scheduled_jobs: set[asyncio.Task] | None = None
@@ -114,7 +116,28 @@ class PluginUpdateManager(MaintenanceActions, Star):
         self._config_migrated = False
 
         self._migrate_legacy_config()
+        plugin_config = self._config_section("plugin_updates")
+        self.plugin_auto_update = plugin_config.get("auto_update", True)
 
+        self.dashboard: DashboardClient | None = None
+        self.scheduler: AsyncIOScheduler | None = None
+        self._startup_task: asyncio.Task | None = None
+        self._astrbot_startup_task: asyncio.Task | None = None
+        self._pending_restart_task: asyncio.Task | None = None
+        self._update_lock = asyncio.Lock()
+
+        self._pending_restart_path = (
+            StarTools.get_data_dir(PLUGIN_NAME) / "pending_restart.json"
+        )
+
+        self._load_settings()
+        self._paused_schedules = set(
+            self._maintenance.read().get("paused_schedules", [])
+        ) & {"plugins", "framework"}
+        if self.proxy_address:
+            logger.info("Configured GitHub download mirror")
+
+    def _load_settings(self) -> None:
         plugin_config = self._config_section("plugin_updates")
         framework_config = self._config_section("framework_updates")
         notification_config = self._config_section("notifications")
@@ -128,7 +151,6 @@ class PluginUpdateManager(MaintenanceActions, Star):
         )
         self.check_times = plugin_config.get("check_times", ["04:00"])
         self.check_on_startup = plugin_config.get("check_on_startup", False)
-        self.plugin_auto_update = plugin_config.get("auto_update", True)
         self.proxy_address = str(network_config.get("github_proxy", "") or "").strip()
         self.github_token = str(network_config.get("github_token", "") or "").strip()
         self.test_mode = debug_config.get("test_mode", False)
@@ -174,17 +196,6 @@ class PluginUpdateManager(MaintenanceActions, Star):
         )
         self._http_cache = BoundedCache(max_entries=128)
 
-        self.dashboard: DashboardClient | None = None
-        self.scheduler: AsyncIOScheduler | None = None
-        self._startup_task: asyncio.Task | None = None
-        self._astrbot_startup_task: asyncio.Task | None = None
-        self._pending_restart_task: asyncio.Task | None = None
-        self._update_lock = asyncio.Lock()
-
-        self._pending_restart_path = (
-            StarTools.get_data_dir(PLUGIN_NAME) / "pending_restart.json"
-        )
-
         self.maintenance_window = str(
             plugin_config.get("maintenance_window") or ""
         ).strip()
@@ -192,9 +203,12 @@ class PluginUpdateManager(MaintenanceActions, Star):
             keep = int(plugin_config.get("backup_keep_count", 3))
         except (ValueError, TypeError):
             keep = 3
-        self._maintenance = MaintenanceStore(self._pending_restart_path.parent, keep)
-        if self.proxy_address:
-            logger.info("Configured GitHub download mirror")
+        if self._maintenance is None:
+            self._maintenance = MaintenanceStore(
+                self._pending_restart_path.parent, keep
+            )
+        else:
+            self._maintenance.keep = max(1, min(20, keep))
 
     def _config_section(self, name: str) -> dict[str, Any]:
         section = self.config.get(name)
@@ -512,7 +526,11 @@ class PluginUpdateManager(MaintenanceActions, Star):
             )
 
         if job_count:
-            self.scheduler.start()
+            self.scheduler.start(paused=True)
+            for kind in self._paused_schedules:
+                for job in self.schedule_jobs(kind):
+                    job.pause()
+            self.scheduler.resume()
             for job in self.scheduler.get_jobs():
                 logger.info(f"定时任务 {job.id} 下一次执行时间：{job.next_run_time}")
         else:
@@ -638,10 +656,12 @@ class PluginUpdateManager(MaintenanceActions, Star):
                             lambda _: asyncio.create_task(self.terminate())
                         )
 
-    async def _scheduled_update_check(self):
+    async def _scheduled_update_check(self, *, manual=False, allow_install=True):
+        if not manual and "plugins" in self._paused_schedules:
+            return
         async with self._scheduled_batch():
             allowed = in_window(self.maintenance_window, datetime.now())
-            if self.plugin_auto_update and allowed:
+            if self.plugin_auto_update and allowed and allow_install:
                 final_message, need_to_restart = await self._check_and_perform_updates(
                     scheduled=True
                 )
@@ -656,18 +676,25 @@ class PluginUpdateManager(MaintenanceActions, Star):
                 if not allowed and self.plugin_auto_update:
                     final_message += "\n当前不在有效维护时段，仅检查不安装。"
                 need_to_restart = False
+            if manual and need_to_restart:
+                final_message = final_message.replace(
+                    "即将重启 AstrBot...", "请手动重启 AstrBot。"
+                )
             await self.send_message_to_admin([Comp.Plain(text=final_message)])
-            if need_to_restart:
+            if need_to_restart and not manual:
                 self._scheduled_restart = True
+            return final_message, need_to_restart
 
-    async def _scheduled_astrbot_update(self):
+    async def _scheduled_astrbot_update(self, *, manual=False, allow_install=True):
+        if not manual and "framework" in self._paused_schedules:
+            return
         if not self.astrbot_update_enabled or not self.astrbot_auto_update:
             return
         async with self._scheduled_batch():
             try:
                 async with self._update_lock:
                     allowed = in_window(self.maintenance_window, datetime.now())
-                    if self.astrbot_framework_auto_update and allowed:
+                    if self.astrbot_framework_auto_update and allowed and allow_install:
                         (
                             result_message,
                             need_to_restart,
@@ -687,10 +714,11 @@ class PluginUpdateManager(MaintenanceActions, Star):
             await self.send_message_to_admin([Comp.Plain(text=result_message)])
             if changelog:
                 await self._send_astrbot_changelog(changelog)
-            if need_to_restart:
+            if need_to_restart and not manual:
                 self._scheduled_restart = True
+            return result_message, need_to_restart
 
-    async def _check_background_update(self) -> None:
+    async def _check_background_update(self, *, poll=False):
         """Block modifications while a prior Dashboard job is still active.
 
         Raises:
@@ -711,6 +739,8 @@ class PluginUpdateManager(MaintenanceActions, Star):
                     "message": "Dashboard 已无此任务，请核对已安装版本。",
                 }
             elif progress.get("status") not in {"success", "error"}:
+                if poll:
+                    return progress
                 raise RuntimeError("上次框架更新仍在后台运行，请稍后再试。")
         else:
             progress = {
@@ -729,6 +759,7 @@ class PluginUpdateManager(MaintenanceActions, Star):
             progress.get("status") == "success",
             str(progress.get("message") or "框架后台任务已结束"),
         )
+        return progress
 
     async def _check_astrbot_update_only(self) -> str:
         """仅检查 AstrBot 框架更新并生成通知，不启动更新任务。"""
@@ -844,17 +875,9 @@ class PluginUpdateManager(MaintenanceActions, Star):
                 target_version = str(release.get("version") or target_version)
 
         logger.info("发现 AstrBot 可用更新，正在启动更新任务。")
-        progress_id = await dashboard.start_astrbot_update(
-            version=target_version,
-            proxy=self.proxy_address,
-            reboot=False,
+        progress_id = await self.start_astrbot_update(
+            dashboard, current_version, target_version
         )
-        if self._maintenance:
-            state = self._maintenance.read()
-            state["progress_id"] = progress_id
-            state["progress_pid"] = os.getpid()
-            state["progress_versions"] = [current_version, target_version]
-            self._maintenance.save(state)
         last_message = ""
         for _ in range(600):
             progress = await dashboard.get_astrbot_update_progress(progress_id)

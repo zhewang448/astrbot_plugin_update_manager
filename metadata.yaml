@@ -2,6 +2,6 @@ name: astrbot_plugin_update_manager
 display_name: 插件更新管理器
 desc: "在插件更新管理页或管理员会话中检查更新、选择版本来源、备份回滚、锁定插件和安排 AstrBot 维护时段。"
 help: "发送 更新管理帮助 查看全部管理命令。先用 插件更新计划 检查来源与兼容性，再用 更新所有插件 执行更新。插件更新历史、重试更新、备份插件、插件回滚 和 锁定插件 用于维护。框架更新独立执行。"
-version: v3.0.0
+version: v3.1.0
 author: bushikq
 repo: https://github.com/zhewang448/astrbot_plugin_update_manager

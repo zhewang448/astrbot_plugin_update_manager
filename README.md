@@ -1,8 +1,8 @@
-# AstrBot 插件更新管理器 v3.1.0
+# AstrBot 插件更新管理器 v3.2.0
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
 
-[下载 v3.1.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.1.0/astrbot_plugin_update_manager-v3.1.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.1.0/astrbot_plugin_update_manager-v3.1.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.1.0)
+[下载 v3.2.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.0/astrbot_plugin_update_manager-v3.2.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.0/astrbot_plugin_update_manager-v3.2.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.2.0)
 
 ## 访问统计
 
@@ -39,7 +39,7 @@
 
 可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并在 WebUI 导入。手动部署时，请将 ZIP 内完整的插件目录解压到 AstrBot 的 `data/plugins/` 下。正式版本来自 `main`，`test` 分支保留测试。
 
-依赖 `APScheduler>=3.10,<4`、`PyYAML>=6.0` 和 `packaging>=21`，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。手动同步开发版时请包含新增的 `dependency_checks.py`，不要把测试目录复制到已安装插件中。
+依赖 `APScheduler>=3.10,<4`、`PyYAML>=6.0` 和 `packaging>=21`，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。手动升级时请包含新增的 `dependency_checks.py`，不要把测试目录复制到已安装插件中。
 
 ## 从 2.x 升级
 
@@ -60,11 +60,11 @@
 
 **浅色更新计划**
 
-![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.1.0/.github/screenshots/maintenance-1440-home-light.png)
+![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.0/.github/screenshots/maintenance-1440-home-light.png)
 
 **深色更新计划**
 
-![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.1.0/.github/screenshots/maintenance-1440-home-dark.png)
+![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.0/.github/screenshots/maintenance-1440-home-dark.png)
 
 </details>
 

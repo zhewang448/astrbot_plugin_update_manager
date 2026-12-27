@@ -88,7 +88,7 @@ class ScheduledPluginUpdateModeContractTests(unittest.TestCase):
         self.assertIn("await self._check_astrbot_update_only()", source)
         self.assertIn("need_to_restart = False", source)
         check_source = ast.unparse(self.framework_check_only)
-        self.assertIn("check_astrbot_update", check_source)
+        self.assertIn("await self.framework_check()", check_source)
         self.assertIn("未执行更新或重启", check_source)
 
     def test_migration_maps_flat_keys_into_nested_sections(self):

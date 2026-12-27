@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec, patch
 from zipfile import ZipFile
 
 import pytest
@@ -44,6 +45,7 @@ def manager(tmp_path):
             entry = next(x for x in archive.namelist() if x.endswith("metadata.yaml"))
             info = yaml.safe_load(archive.read(entry))
             plugin.version = info["version"]
+            plugin.author = info["author"]
             (source / "metadata.yaml").write_bytes(archive.read(entry))
             (source / "main.py").write_bytes(
                 archive.read(entry.replace("metadata.yaml", "main.py"))
@@ -62,18 +64,244 @@ def manager(tmp_path):
     return m
 
 
-async def download(url, path):
+async def download(url, path, *, author="Test"):
     info = {
         "name": "demo",
         "version": "v2.0",
         "repo": REPO,
-        "author": "Test",
+        "author": author,
         "desc": "Demonstration",
     }
     with ZipFile(path, "w") as archive:
         archive.writestr("demo/metadata.yaml", yaml.safe_dump(info))
         archive.writestr("demo/main.py", "new")
     return info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("author", ["Other", None])
+async def test_package_identity_checked_before_backup_or_install(
+    manager, explicit, author
+):
+    native = manager.context._star_manager
+    plan = dict(
+        name="demo",
+        version="v1.0",
+        online_version="v2.0",
+        download_url=REPO + "/archive/main.zip",
+        repository_url=REPO,
+    )
+    archive = None
+
+    async def wrong_author(url, path):
+        return await download(url, path, author=author)
+
+    manager._download_archive = AsyncMock(side_effect=wrong_author)
+    if explicit:
+        archive = manager._maintenance.root / "explicit.zip"
+        plan["archive_metadata"] = await wrong_author("", archive)
+    with pytest.raises(RuntimeError, match="作者"):
+        await manager._perform_plugin_change(
+            plan, "reinstall" if explicit else "update", archive=archive
+        )
+    assert manager._download_archive.await_count == (0 if explicit else 1)
+    assert not manager._maintenance.read()["backups"]
+    native.install_plugin_from_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_stale_author_before_downloading(manager):
+    manager.context.get_registered_star("demo").author = "Test"
+    manager._download_archive = AsyncMock()
+    plan = dict(name="demo", author="Old", version="v1.0", download_url="test")
+    with pytest.raises(RuntimeError, match="作者"):
+        await manager._perform_plugin_change(plan, "update")
+    manager._download_archive.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_backup_requires_author_of_loaded_plugin(manager):
+    manager.context.get_registered_star("demo").author = "Different"
+    with pytest.raises(ValueError, match="作者"):
+        await manager.backup_plugin("demo")
+    assert not manager._maintenance.read()["backups"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_rollback_rejects_another_author_even_with_legacy_index(manager, legacy):
+    await manager.backup_plugin("demo")
+    store = manager._maintenance
+    state = store.read()
+    if legacy:
+        state["backups"][0].pop("plugin_id", None)
+        store.save(state)
+    native = manager.context._star_manager
+    metadata = native.plugin_store_path / "demo" / "metadata.yaml"
+    metadata.write_text(
+        metadata.read_text(encoding="utf-8").replace("Test", "Other"),
+        encoding="utf-8",
+    )
+    if not legacy:
+        manager.context.get_registered_star("demo").author = "Other"
+    with pytest.raises(ValueError, match="作者"):
+        await manager.rollback_plugin("demo")
+    native.install_plugin_from_file.assert_not_awaited()
+    assert store.read()["backups"] == state["backups"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_backup_uses_archive_identity_and_checks_new_index(
+    manager, tmp_path
+):
+    await manager.backup_plugin("demo")
+    store = manager._maintenance
+    entry = store.read()["backups"][0]
+    destination = tmp_path / "staged.zip"
+    assert entry.pop("plugin_id") == "test/demo"
+    assert store.stage(entry, destination) == "test/demo"
+    with pytest.raises(ValueError, match="身份"):
+        store.stage({**entry, "plugin_id": "other/demo"}, destination)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modern", [True, False])
+@pytest.mark.parametrize("author", ["TEST", "Other"])
+async def test_repository_identity_and_native_signature(manager, modern, author):
+    native = manager.context._star_manager
+    installed = manager.context.get_registered_star("demo")
+    installed.author = "Test"
+    metadata = dict(name="demo", author=author, version="v2.0", repo=REPO)
+    native._pm_lock = asyncio.Lock()
+    native._updater = NS(
+        install=AsyncMock(return_value="staged"),
+        inspect_plugin_directory=lambda path: {"metadata": metadata},
+    )
+    called = AsyncMock()
+
+    async def new_install(path, *, expected_plugin=None):
+        await called(path, expected_plugin)
+
+    async def old_install(path):
+        await called(path, None)
+
+    native._install_plugin_from_directory = new_install if modern else old_install
+    plan = dict(name="demo", version="v1.0", online_version="v2.0")
+    if author == "Other":
+        with pytest.raises(ValueError, match="作者"):
+            await manager._install_repository(REPO, plan)
+        called.assert_not_awaited()
+    else:
+        await manager._install_repository(REPO, plan)
+        called.assert_awaited_once_with("staged", installed if modern else None)
+    native._updater.install.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_repair_checks_known_author_without_backing_up_or_redownloading(
+    manager,
+):
+    native = manager.context._star_manager
+    native.failed_plugin_dict = {"broken": dict(name="demo", author="Other")}
+    manager.context.get_all_stars = lambda: []
+    manager.context.get_registered_star = lambda name: None
+
+    async def repair(candidate):
+        manager.context.get_registered_star = lambda name: NS(
+            name=name, author="Other", version="v2.0", root_dir_name="broken"
+        )
+
+    manager._apply_plugin_update = AsyncMock(side_effect=repair)
+    manager._download_archive = AsyncMock()
+    plan = dict(
+        name="demo",
+        root_dir_name="broken",
+        author="test",
+        failed=True,
+        online_version="v2.0",
+        download_url="test",
+    )
+    with pytest.raises(RuntimeError, match="作者"):
+        await manager._perform_plugin_change(plan, "repair")
+    manager._apply_plugin_update.assert_not_awaited()
+    native.failed_plugin_dict["broken"].pop("author")
+    with pytest.raises(RuntimeError, match="作者"):
+        await manager._perform_plugin_change(plan, "repair")
+    manager._apply_plugin_update.assert_awaited_once_with(plan)
+    manager._download_archive.assert_not_awaited()
+    assert not manager._maintenance.read()["backups"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "author,disappeared", [("Fork", False), ("Test", True), ("TEST", False)]
+)
+async def test_failed_repair_checks_staged_package_and_keeps_failed_dir(
+    manager, author, disappeared
+):
+    native = manager.context._star_manager
+    native._pm_lock = asyncio.Lock()
+    native.failed_plugin_dict = {"old-dir": {"name": "demo"}}
+    manager.context.get_registered_star = lambda name: None
+    info = dict(name="demo", author=author, version="v2.0", repo=REPO)
+
+    async def stage(repo_url, proxy, *, download_url, target_dir):
+        assert download_url == REPO + "/archive/commit.zip"
+        if disappeared:
+            native.failed_plugin_dict.clear()
+        return str(target_dir)
+
+    async def install(path, *, failed_dir_name):
+        assert failed_dir_name == "old-dir" and native._pm_lock.locked()
+        manager.context.get_registered_star = lambda name: NS(
+            **info, root_dir_name=failed_dir_name
+        )
+
+    native._updater = NS(
+        install=AsyncMock(side_effect=stage),
+        inspect_plugin_directory=lambda path: {"metadata": info},
+    )
+    native._install_plugin_from_directory = create_autospec(
+        install, side_effect=install
+    )
+    plan = dict(
+        name="demo",
+        author="Test",
+        root_dir_name="old-dir",
+        failed=True,
+        online_version="v2.0",
+        repository_url=REPO,
+        download_url=REPO + "/archive/commit.zip",
+    )
+    if disappeared or author == "Fork":
+        with pytest.raises(RuntimeError, match="目录已变化" if disappeared else "作者"):
+            await manager._perform_plugin_change(plan, "repair")
+        native._install_plugin_from_directory.assert_not_awaited()
+    else:
+        await manager._perform_plugin_change(plan, "repair")
+        native._install_plugin_from_directory.assert_awaited_once()
+    native._updater.install.assert_awaited_once()
+    native.update_plugin.assert_not_awaited()
+    assert not manager._maintenance.read()["backups"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_replace_a_different_registered_author(manager):
+    native = manager.context._star_manager
+    manager._download_archive = AsyncMock(side_effect=download)
+    registered = manager.context.get_registered_star("demo")
+
+    async def switched_after_install(path):
+        registered.author = "Other"
+        registered.version = "v2.0"
+
+    native.install_plugin_from_file.side_effect = switched_after_install
+    plan = dict(name="demo", version="v1.0", online_version="v2.0", download_url="test")
+    with pytest.raises(RuntimeError, match="自动恢复失败.*备份 ID"):
+        await manager._perform_plugin_change(plan, "update")
+    native.install_plugin_from_file.assert_awaited_once()
+    assert manager._maintenance.read()["backups"][0]["plugin_id"] == "test/demo"
 
 
 @pytest.mark.asyncio
@@ -181,6 +409,49 @@ async def test_release_policy_and_pins(manager):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sources",
+    [(), ("market",), ("custom",), ("repository",), ("market", "custom", "repository")],
+)
+async def test_update_plan_command_formats_sources_without_installing(manager, sources):
+    rows = [
+        {
+            "name": f"demo_{source}",
+            "source_type": source,
+            "version": "v1.0",
+            "online_version": "v2.0",
+            "repository_url": REPO,
+        }
+        for source in sources
+    ]
+    for row in rows:
+        if row["source_type"] != "market":
+            row.update(source_ref="stable", commit_sha="abcdef0123" * 4)
+    manager.get_need_update_plugins_list = AsyncMock(
+        return_value=main.UpdateCheckResult(status="ok", updates=rows)
+    )
+    expected = {
+        "market": "demo_market · 市场 · example/demo",
+        "custom": "demo_custom · 自定义源 · example/demo · stable · abcdef01",
+        "repository": "demo_repository · 原仓库 · example/demo · stable · abcdef01",
+    }
+    for command in ("检查插件更新", "插件更新计划"):
+        event = NS(message_str=command, plain_result=Text)
+        replies = [msg async for msg in manager.check_plugins_command(event)]
+        assert len(replies) == 2
+        report, _, plan = replies[-1].partition("\n\n更新来源\n")
+        if not sources:
+            assert "没有发现需要更新" in report and not plan
+        elif command == "检查插件更新":
+            assert "需要更新" in report and not plan
+        else:
+            assert plan.splitlines()[:-1] == [expected[s] for s in sources]
+            assert "安装前备份源码" in plan.splitlines()[-1]
+    manager.context._star_manager.install_plugin_from_file.assert_not_awaited()
+    manager.context._star_manager.update_plugin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_market_compatibility_blocks_plan(manager):
     manager._fetch_online_plugins.return_value = {
         "demo": {
@@ -247,6 +518,74 @@ async def test_backup_retention_and_checksum(manager):
     with pytest.raises(ValueError, match="SHA-256"):
         await manager.rollback_plugin("demo")
     manager.context._star_manager.install_plugin_from_file.assert_not_awaited()
+
+
+def test_capture_prunes_ignored_subtrees_and_stages_yml(manager, tmp_path):
+    store = manager._maintenance
+    base = manager.context._star_manager.plugin_store_path
+    source = base / "demo"
+    (source / "metadata.yaml").rename(source / "metadata.yml")
+    nested = source / "nested"
+    for name in (".git", "__pycache__", ".pytest_cache", ".ruff_cache"):
+        ignored = nested / name / "objects"
+        ignored.mkdir(parents=True)
+        (ignored / "skip").write_bytes(b"skip")
+    for suffix in ("py", "pyc", "pyo"):
+        (nested / f"active.{suffix}").write_bytes(b"active")
+
+    with patch("os.scandir", wraps=os.scandir) as scans:
+        entry = store.capture(base, "demo", "demo", "v1.0")
+    assert [Path(call.args[0]) for call in scans.call_args_list] == [source, nested]
+    staged = tmp_path / "verified.zip"
+    store.stage(entry, staged)
+    with ZipFile(staged) as archive:
+        assert set(archive.namelist()) == {
+            "demo/metadata.yml",
+            "demo/main.py",
+            "demo/nested/active.py",
+        }
+        assert archive.read("demo/nested/active.py") == b"active"
+
+
+def test_capture_rotates_only_own_snapshots_in_one_index_commit(manager):
+    store = manager._maintenance
+    store.keep = 1
+    base = manager.context._star_manager.plugin_store_path
+    other = base / "other"
+    other.mkdir()
+    (other / "metadata.yaml").write_text(
+        "name: other\nauthor: Test\ndesc: Test\nversion: v1.0", encoding="utf-8"
+    )
+    store.capture(base, "demo", "demo", "v1.0")
+    unrelated = store.capture(base, "other", "other", "v1.0")
+    store.capture(base, "demo", "demo", "v1.0", defer_rotation=True)
+    assert len(store.read()["backups"]) == 3
+    with (
+        patch.object(store, "read", wraps=store.read) as read,
+        patch.object(store, "save", wraps=store.save) as save,
+    ):
+        latest = store.capture(base, "demo", "demo", "v1.0")
+    read.assert_called_once()
+    save.assert_called_once()
+    assert store.read()["backups"] == [latest, unrelated]
+    assert {p.stem for p in store.backups.glob("*.zip")} == {
+        latest["id"],
+        unrelated["id"],
+    }
+
+
+def test_failed_capture_preserves_previous_index_and_archive(manager):
+    store = manager._maintenance
+    store.keep = 1
+    base = manager.context._star_manager.plugin_store_path
+    previous = store.capture(base, "demo", "demo", "v1.0")
+    index = store.path.read_bytes()
+    with patch.object(store, "save", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            store.capture(base, "demo", "demo", "v1.0")
+    assert store.path.read_bytes() == index
+    assert list(store.backups.iterdir()) == [store.backups / (previous["id"] + ".zip")]
+    store.stage(previous, store.root / "verified.zip")
 
 
 @pytest.mark.asyncio
@@ -318,7 +657,7 @@ def test_dashboard_tls_loopback():
 def page(manager):
     import importlib.util
     import sys
-    from unittest.mock import Mock, patch
+    from unittest.mock import Mock
 
     request = NS(username="admin", json=AsyncMock())
     api = NS(
@@ -480,8 +819,6 @@ async def test_failed_rollback_with_single_backup_preserves_requested_snapshot(m
 
 @pytest.mark.asyncio
 async def test_pending_framework_task_is_rechecked_before_plugin_changes(manager):
-    import os
-
     store = manager._maintenance
     store.save(
         {
@@ -502,6 +839,70 @@ async def test_pending_framework_task_is_rechecked_before_plugin_changes(manager
     await manager.backup_plugin("demo")
     assert "progress_id" not in store.read()
     assert store.read()["history"][1]["target"] == "after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("success", "success"),
+        ("error", "error"),
+        ("idle", "unknown"),
+        ("stale", "unknown"),
+    ],
+)
+async def test_framework_completion_commits_history_and_progress_once(
+    manager, status, expected
+):
+    store = manager._maintenance
+    state = store.read()
+    state.update(
+        progress_id="job",
+        progress_pid=-1 if status == "stale" else os.getpid(),
+        progress_versions=["before", "after"],
+        locks={"demo": "v1.0"},
+    )
+    store.save(state)
+    client = manager._get_dashboard_client.return_value
+    client.get_astrbot_update_progress = AsyncMock(
+        return_value={"status": status, "message": "see https://example.test/private"}
+    )
+    with (
+        patch.object(store, "read", wraps=store.read) as read,
+        patch.object(store, "save", wraps=store.save) as save,
+    ):
+        result = await manager._check_background_update(poll=True)
+    assert result["status"] == expected
+    read.assert_called_once()
+    save.assert_called_once()
+    if status == "stale":
+        manager._get_dashboard_client.assert_not_awaited()
+    else:
+        client.get_astrbot_update_progress.assert_awaited_once_with("job")
+    assert not await manager._check_background_update(poll=True)
+    final = store.read()
+    assert not {"progress_id", "progress_pid", "progress_versions"} & final.keys()
+    assert final["locks"] == state["locks"]
+    (entry,) = final["history"]
+    assert entry["action"] == "framework" and entry["ok"] == (status == "success")
+    assert (entry["version"], entry["target"]) == ("before", "after")
+    assert "private" not in entry["message"]
+
+
+@pytest.mark.asyncio
+async def test_framework_poll_failure_keeps_pending_task(manager):
+    store = manager._maintenance
+    manager.astrbot_update_enabled = True
+    manager.astrbot_include_prerelease = False
+    client = manager._get_dashboard_client.return_value
+    client.start_astrbot_update = AsyncMock(return_value="job")
+    client.get_astrbot_update_progress = AsyncMock(side_effect=OSError("offline"))
+    await manager.start_astrbot_update(client, "v4.30.5", "v4.31.0")
+    assert store.read()["progress_versions"] == ["v4.30.5", "v4.31.0"]
+    pending = store.path.read_bytes()
+    with pytest.raises(OSError, match="offline"):
+        await manager._check_background_update(poll=True)
+    assert store.path.read_bytes() == pending
 
 
 @pytest.mark.asyncio
@@ -590,7 +991,6 @@ async def test_scheduled_self_update_defers_executor_shutdown(manager, monkeypat
 async def test_archive_stream_is_inspected_before_native_install(
     manager, monkeypatch, tmp_path
 ):
-    import aiohttp
     from unittest.mock import Mock
 
     data = tmp_path / "source.zip"
@@ -608,7 +1008,8 @@ async def test_archive_stream_is_inspected_before_native_install(
     result = AsyncMock()
     result.__aenter__.return_value = response
     session.get = Mock(return_value=result)
-    monkeypatch.setattr(aiohttp, "ClientSession", Mock(return_value=session))
+    # The AstrBot stub restores sys.modules, so a fresh import can be a different module.
+    monkeypatch.setattr(main.aiohttp, "ClientSession", Mock(return_value=session))
     target = tmp_path / "plugin.zip"
     assert (
         await manager._download_archive("https://example.test/demo.zip", target)

@@ -1,11 +1,12 @@
 import asyncio
 import importlib
+import json
 import logging
 import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 # Keep the scheduler and lazily loaded trigger classes in the same module cache
 # when the AstrBot stubs below temporarily replace sys.modules.
@@ -109,6 +110,60 @@ def make_manager(installed):
 
 
 class MarketIdentityTests(unittest.TestCase):
+    def test_same_repo_does_not_override_different_author(self):
+        for strict in (False, True):
+            for saved in ("", ORIGINAL_ID):
+                with self.subTest(strict=strict, saved=saved):
+                    market = {FORK_ID: {**MARKET[FORK_ID], "repo": ORIGINAL_REPO}}
+                    if strict:
+                        market["$meta"] = {"schema_version": 1}
+                    plugin = {
+                        "name": PARSER,
+                        "author": "饰乐",
+                        "repo": ORIGINAL_REPO,
+                        "install_source": {"market_plugin_id": saved},
+                    }
+                    match = utils.find_market_entry(
+                        plugin, utils.build_market_index(market)
+                    )
+                    self.assertIsNone(match.entry)
+
+    def test_schema_v1_uses_manifest_not_reserved_fields_or_legacy_aliases(self):
+        plugin = {
+            "name": PARSER,
+            "author": "饰乐",
+            "repo": ORIGINAL_REPO,
+            "install_source": {"market_plugin_id": ORIGINAL_ID},
+        }
+        metadata = {
+            **MARKET[ORIGINAL_ID],
+            "market_plugin_id": FORK_ID,
+            "plugin_id": FORK_ID,
+        }
+        metadata.pop("name")
+        data = {"$meta": {"schema_version": 1}, PARSER: metadata}
+        index = utils.build_market_index(data)
+        self.assertEqual(set(index.by_id), {ORIGINAL_ID})
+        self.assertEqual(
+            utils.find_market_entry(plugin, index).entry["_market_id"], ORIGINAL_ID
+        )
+        self.assertFalse(index.by_repo)
+        self.assertFalse(index.by_name)
+        for key, entry in [
+            (ORIGINAL_ID, MARKET[ORIGINAL_ID]),
+            (FORK_ID, MARKET[ORIGINAL_ID]),
+        ]:
+            with self.subTest(key=key):
+                duplicate = utils.build_market_index({**data, key: entry})
+                self.assertEqual(
+                    utils.find_market_entry(plugin, duplicate).status, "source_conflict"
+                )
+        for version in (None, True, 2):
+            with self.assertRaises(ValueError):
+                utils.build_market_index(
+                    {"$meta": {"schema_version": version}, **MARKET}
+                )
+
     def test_homonyms_use_the_original_market_id(self):
         plugin = {"name": PARSER, "install_source": {"market_plugin_id": ORIGINAL_ID}}
         index = utils.build_market_index(MARKET)
@@ -136,6 +191,276 @@ class MarketIdentityTests(unittest.TestCase):
 
 
 class UpdateSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_broken_install_uses_recorded_identity_even_without_local_metadata(
+        self,
+    ):
+        source = {
+            "install_method": "market",
+            "market_plugin_id": ORIGINAL_ID,
+            "repo": ORIGINAL_REPO,
+        }
+        for entry in (
+            {"author": "chq201019", "name": PARSER},
+            {"name": PARSER},
+            {"name": PARSER, "market_plugin_id": ORIGINAL_ID, "author": "chq201019"},
+        ):
+            with self.subTest(entry=entry):
+                manager = make_manager(
+                    [
+                        {
+                            "name": PARSER,
+                            "root_dir_name": "broken",
+                            "failed": True,
+                            "install_source": source,
+                        }
+                    ]
+                )
+                manager._fetch_online_plugins.return_value = {
+                    FORK_ID: {**entry, "version": "2.0", "repo": ORIGINAL_REPO}
+                }
+                manager._fetch_custom_source = AsyncMock()
+                result = await manager.get_need_update_plugins_list(
+                    repair_target="broken"
+                )
+                self.assertIsNone(result.repair_candidate)
+                self.assertFalse(result.updates)
+                self.assertIn("身份", result.source_errors[0]["error"])
+                manager._fetch_custom_source.assert_not_awaited()
+
+    async def test_nonmarket_inventory_never_queries_default_market(self):
+        for method in ("repository", "git", "url", "upload", "unknown"):
+            with self.subTest(method=method):
+                source = {
+                    "schema_version": 1,
+                    "install_method": method,
+                    "repo": ORIGINAL_REPO + "/tree/preview",
+                    "download_url": "https://example.test/previous.zip",
+                }
+                plugin = {
+                    **MARKET[ORIGINAL_ID],
+                    "install_source": source,
+                    "version": "1.0",
+                }
+                manager = make_manager([plugin])
+                manager._fetch_custom_source = AsyncMock(
+                    return_value={
+                        **MARKET[ORIGINAL_ID],
+                        "repo_url": ORIGINAL_REPO,
+                        "ref": "preview",
+                        "commit_sha": "a" * 40,
+                        "download_url": ORIGINAL_REPO + "/archive/latest.zip",
+                    }
+                )
+                result = await manager.get_need_update_plugins_list()
+                manager._fetch_online_plugins.assert_not_awaited()
+                if method in ("upload", "unknown"):
+                    manager._fetch_custom_source.assert_not_awaited()
+                    self.assertFalse(result.updates)
+                    self.assertIn("绑定", result.source_errors[0]["error"])
+                    manager.custom_plugin_sources = [
+                        {"plugin": PARSER, "repo": ORIGINAL_REPO}
+                    ]
+                    checked = await manager.get_need_update_plugins_list()
+                    self.assertEqual(checked.updates[0]["source_type"], "custom")
+                    manager._fetch_online_plugins.assert_not_awaited()
+                else:
+                    self.assertEqual(result.updates[0]["source_type"], "repository")
+                    self.assertEqual(
+                        manager._fetch_custom_source.await_args.args[1].branch,
+                        "preview",
+                    )
+
+    async def test_strict_registry_is_indexed_once_with_one_dependency_snapshot(self):
+        registry = "https://registry.test/official"
+        data = {"$meta": {"schema_version": 1}}
+        installed = []
+        for i in range(120):
+            name = f"p_{i}"
+            key = f"owner/{name}"
+            data[key] = {
+                "name": name,
+                "author": "owner",
+                "version": "2",
+                "repo": f"https://github.com/owner/{name}",
+            }
+            installed.append(
+                {
+                    **data[key],
+                    "version": "1",
+                    "root_dir_name": name,
+                    "install_source": {
+                        "registry_url": registry,
+                        "market_plugin_id": key,
+                        "install_method": "market",
+                    },
+                }
+            )
+        manager = make_manager(installed)
+        manager.context = SimpleNamespace(get_all_stars=Mock(return_value=[]))
+        manager._fetch_online_plugins.return_value = data
+        manager._fetch_custom_source = AsyncMock()
+        with patch.object(
+            main, "build_market_index", wraps=utils.build_market_index
+        ) as build:
+            result = await manager.get_need_update_plugins_list()
+            build.assert_called_once()
+        manager.context.get_all_stars.assert_called_once()
+        manager._fetch_online_plugins.assert_awaited_once()
+        self.assertEqual(manager._fetch_online_plugins.await_args.args[1], registry)
+        manager._fetch_custom_source.assert_not_awaited()
+        self.assertEqual(len(result.updates), len(installed))
+        self.assertTrue(all(item["dependency_note"] for item in result.updates))
+
+    async def test_github_dependencies_and_failed_repair_identity_are_checked(self):
+        manager = make_manager(
+            [
+                {
+                    **MARKET[ORIGINAL_ID],
+                    "version": "1.0",
+                    "failed": True,
+                    "root_dir_name": "old",
+                }
+            ]
+        )
+        manager.custom_plugin_sources = [{"plugin": PARSER, "repo": ORIGINAL_REPO}]
+        manager._fetch_json_cached = AsyncMock(
+            side_effect=[{"default_branch": "main"}, {"sha": "a" * 40}] * 2
+        )
+        manager._fetch_text_cached = AsyncMock(
+            side_effect=[
+                f'name: {PARSER}\nversion: "2"\nauthor: 饰乐\ndependencies:\n  team/provider: ">=1"',
+                f'name: {PARSER}\nversion: "2"\nauthor: fork',
+            ]
+        )
+        for reason in ("team/provider", "author/name"):
+            result = await manager.get_need_update_plugins_list(repair_target="old")
+            self.assertIn(reason, result.checked[0]["blocked"])
+            self.assertIsNone(result.repair_candidate)
+            self.assertFalse(result.updates)
+        manager._fetch_online_plugins.assert_not_awaited()
+
+    async def test_registries_are_bounded_deduplicated_and_preserve_input_order(self):
+        urls = [f"https://registry.test/{i}" for i in range(8)]
+        installed = [
+            {
+                "name": PARSER,
+                "version": "1.0",
+                "root_dir_name": str(i),
+                "install_source": {
+                    "registry_url": url,
+                    "market_plugin_id": ORIGINAL_ID,
+                },
+            }
+            for i, url in enumerate([*urls, urls[0]])
+        ]
+        manager = make_manager(installed)
+        active = peak = 0
+
+        async def fetch(_session, url, *, no_proxy=False):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                if url == urls[0]:
+                    await asyncio.sleep(0)
+                if url == urls[1]:
+                    raise OSError("offline")
+                return MARKET
+            finally:
+                active -= 1
+
+        manager._fetch_online_plugins.side_effect = fetch
+        result = await manager.get_need_update_plugins_list(no_proxy=True)
+        calls = manager._fetch_online_plugins.await_args_list
+        self.assertCountEqual([call.args[1] for call in calls], urls)
+        self.assertTrue(all(call.kwargs["no_proxy"] for call in calls))
+        self.assertEqual(peak, 5)
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(
+            [row["root_dir_name"] for row in result.updates],
+            [str(i) for i in range(len(installed)) if i != 1],
+        )
+
+    async def test_repair_keeps_verified_identity_when_local_version_is_missing(self):
+        manager = make_manager(
+            [
+                {
+                    "name": PARSER,
+                    "root_dir_name": "broken",
+                    "failed": True,
+                    "install_source": {"market_plugin_id": ORIGINAL_ID},
+                }
+            ]
+        )
+        result = await manager.get_need_update_plugins_list(repair_target="broken")
+        self.assertEqual(result.repair_candidate["market_id"], ORIGINAL_ID)
+        self.assertFalse(result.repair_candidate["blocked"])
+        self.assertTrue(result.checked[0]["blocked"])
+        self.assertEqual(len(result.invalid_versions), 1)
+        self.assertFalse(result.updates)
+
+        manager._maintenance = SimpleNamespace(read=lambda: {"locks": {PARSER: "1.0"}})
+        locked = await manager.get_need_update_plugins_list(repair_target="broken")
+        self.assertIsNone(locked.repair_candidate)
+        self.assertIn("锁定", locked.checked[0]["blocked"])
+
+    async def test_conflicting_custom_bindings_never_reopen_market_lookup(self):
+        manager = make_manager(
+            [{"name": PARSER, "version": "1.6.1", "repo": ORIGINAL_REPO}]
+        )
+        manager.custom_plugin_sources = [
+            {"plugin": PARSER, "repo": repo} for repo in (ORIGINAL_REPO, FORK_REPO)
+        ]
+        manager._fetch_custom_source = AsyncMock()
+
+        with patch.object(main.aiohttp, "ClientSession") as session:
+            result = await manager.get_need_update_plugins_list(reinstall_target=PARSER)
+        session.assert_not_called()
+        self.assertIsNone(result.repair_candidate)
+        self.assertEqual(result.custom_source_errors[0]["plugin"], PARSER)
+        manager._fetch_online_plugins.assert_not_awaited()
+        manager._fetch_custom_source.assert_not_awaited()
+
+    async def test_registry_failures_and_identity_conflicts_do_not_fall_back(self):
+        offline = "https://example.com/offline.json"
+        manager = make_manager(
+            [
+                {
+                    "name": PARSER,
+                    "repo": repo,
+                    "version": "1.6.1",
+                    "install_source": {
+                        "registry_url": registry,
+                        "market_plugin_id": key,
+                    },
+                }
+                for registry, key, repo in [
+                    (offline, ORIGINAL_ID, ORIGINAL_REPO),
+                    (offline, FORK_ID, FORK_REPO),
+                    ("", FORK_ID, ORIGINAL_REPO),
+                    ("", "missing", f"https://github.com/other/{PARSER}"),
+                    (main.MARKET_URLS[0], ORIGINAL_ID, ORIGINAL_REPO),
+                ]
+            ]
+        )
+
+        async def fetch(_session, registry_url=""):
+            return None if registry_url == offline else MARKET
+
+        manager._fetch_online_plugins.side_effect = fetch
+        manager._fetch_custom_source = AsyncMock()
+        result = await manager.get_need_update_plugins_list()
+        self.assertEqual(manager._fetch_online_plugins.await_count, 2)
+        manager._fetch_custom_source.assert_not_awaited()
+        self.assertTrue(result.market_fetch_failed)
+        self.assertEqual(result.status, "partial")
+        self.assertEqual([row["market_id"] for row in result.updates], [ORIGINAL_ID])
+        self.assertEqual(len(result.source_errors), 1)
+        self.assertIn("不一致", result.source_errors[0]["error"])
+        self.assertCountEqual(result.ambiguous[0]["candidates"], [ORIGINAL_ID, FORK_ID])
+        self.assertEqual(result.not_found, [])
+
     async def test_failed_plugin_uses_original_market_and_exact_directory(self):
         directory = f"{PARSER}-old"
         registry = "https://example.com/plugins.json"
@@ -200,13 +525,16 @@ class UpdateSourceTests(unittest.IsolatedAsyncioTestCase):
         manager = make_manager([])
         manager._get_dashboard_client.side_effect = OSError
         manager.context = SimpleNamespace(
-            get_all_stars=lambda: [SimpleNamespace(name=PARSER, version="1.6.1")]
+            get_all_stars=Mock(
+                return_value=[SimpleNamespace(name=PARSER, version="1.6.1")]
+            )
         )
         sources = {
             PARSER: {"install_method": "market", "market_plugin_id": ORIGINAL_ID}
         }
         with patch.object(main.sp, "global_get", AsyncMock(return_value=sources)):
             result = await manager.get_need_update_plugins_list()
+        manager.context.get_all_stars.assert_called_once()
         self.assertTrue(result.installed_list_unavailable)
         self.assertEqual(result.updates[0]["repository_url"], ORIGINAL_REPO)
 
@@ -242,6 +570,69 @@ class RepositoryInstallSourceTests(unittest.IsolatedAsyncioTestCase):
         }
         manager._fetch_custom_source = AsyncMock(return_value=remote)
         return remote
+
+    async def test_shared_fetch_revalidates_each_install_and_expires_after_scan(self):
+        manager = make_manager(
+            [
+                self.make_branch_install(),
+                dict(self.make_branch_install(), root_dir_name="old", version="1.0"),
+                {"name": "other", "version": "1.0"},
+            ]
+        )
+        manager.custom_plugin_sources = [{"plugin": "other", "repo": self.repo}]
+
+        async def fetch_text(_session, url, **kwargs):
+            if url.endswith("/commits/main"):
+                return json.dumps({"sha": "a" * 40})
+            if "/contents/metadata.yaml?" in url:
+                return f"name: {self.calendar}\nversion: v1.4.1\nrepo: {self.repo}"
+            return '{"default_branch": "main"}'
+
+        manager._fetch_text_cached = AsyncMock(side_effect=fetch_text)
+
+        result = await manager.get_need_update_plugins_list()
+        # Default branch, commit SHA and metadata: one lookup each for all installs.
+        self.assertEqual(manager._fetch_text_cached.await_count, 3)
+        self.assertEqual(len(result.checked), 2)
+        self.assertEqual([row["root_dir_name"] for row in result.updates], ["old"])
+        self.assertEqual(result.custom_source_errors[0]["plugin"], "other")
+        self.assertIn("插件名", result.custom_source_errors[0]["error"])
+
+        manager._fetch_text_cached.side_effect = main.GitHubRequestError(404)
+        retry = await manager.get_need_update_plugins_list()
+        self.assertEqual(manager._fetch_text_cached.await_count, 4)
+        self.assertEqual(retry.checked, [])
+        self.assertEqual(retry.unavailable_repositories, [self.calendar] * 2)
+        self.assertEqual(retry.custom_source_errors[0]["plugin"], "other")
+        self.assertIn("404", retry.custom_source_errors[0]["error"])
+
+    async def test_different_branches_and_release_channel_are_not_coalesced(self):
+        manager = make_manager(
+            [
+                self.make_branch_install(),
+                {"name": "preview", "version": "1.0"},
+                {"name": "published", "version": "1.0"},
+            ]
+        )
+        manager.custom_plugin_sources = [
+            {"plugin": "preview", "repo": self.repo, "branch": "preview"},
+            {"plugin": "published", "repo": self.repo, "channel": "release"},
+        ]
+        remote = self.mock_repository(manager, version="1.4.2")
+
+        async def fetch(_session, binding):
+            ref = binding.branch or (
+                "v1.4.2" if binding.channel == "release" else "main"
+            )
+            return {**remote, "name": binding.plugin, "ref": ref}
+
+        manager._fetch_custom_source.side_effect = fetch
+        result = await manager.get_need_update_plugins_list()
+        self.assertEqual(manager._fetch_custom_source.await_count, 3)
+        self.assertEqual(
+            {row["name"]: row["source_ref"] for row in result.updates},
+            {self.calendar: "main", "preview": "preview", "published": "v1.4.2"},
+        )
 
     async def test_check_uses_market_instead_of_previous_repository_download(self):
         manager = make_manager(

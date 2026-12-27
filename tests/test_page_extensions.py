@@ -1,6 +1,8 @@
+import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from test_maintenance import manager, page  # noqa: F401
 from test_update_sources import main
@@ -192,3 +194,199 @@ async def test_settings_save(setup_page):
         }
     )
     assert m.scheduler is None
+
+
+async def test_actions_only_read_inventory_when_needed(setup_page):
+    c, call = setup_page
+    ctx = c.manager.context
+    with patch.object(ctx, "get_all_stars", wraps=ctx.get_all_stars) as scan:
+        assert (await call("save_settings", revision="stale"))[0] == 409
+        assert (await call("repair_preview", name="missing"))[0] == 400
+        scan.assert_not_called()
+        assert (await call("settings"))[0] == 200
+        scan.assert_called_once_with()  # Dynamic plugin names for the schema only.
+        scan.reset_mock()
+        status, reply = await call("framework_progress")
+        assert status == 200 and reply["state"]["items"][0]["name"] == "demo"
+        scan.assert_called_once_with()
+
+
+async def test_settings_share_inventory_across_legacy_and_grouped_fields(setup_page):
+    c, call = setup_page
+    m = c.manager
+    m.context.get_registered_star("demo").display_name = "示例"
+    m.context._star_manager.failed_plugin_dict = {
+        "broken": {"name": "failed"},
+        "internal": {"reserved": True},
+    }
+    m.black_plugin_list = ["missing"]
+    code, result = await call("settings")
+    assert code == 200
+    grouped = result["schema"]["plugin_updates"]["items"]
+    template = grouped["custom_plugin_sources"]["templates"]["github_metadata"]
+    selectors = [template["items"]["plugin"]]
+    for key in ("white_plugin_list", "black_plugin_list"):
+        selectors.extend([grouped[key], m.config.schema[key]])
+    for selector in selectors:
+        assert selector["options"] == ["demo", "failed", "missing"]
+        assert selector["labels"] == [
+            "示例（demo）",
+            "failed（加载失败）",
+            "missing（当前未加载）",
+        ]
+
+
+async def test_schedule_uses_one_job_snapshot(setup_page):
+    c, _ = setup_page
+    scheduler = c.manager.scheduler = Mock()
+    first = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    scheduler.get_jobs.return_value = [
+        Mock(id="demo_plugin_update_1", next_run_time=first.replace(hour=2)),
+        Mock(id="demo_plugin_update_2", next_run_time=first),
+        Mock(id="demo_astrbot_update", next_run_time=None),
+    ]
+    tasks = {task["kind"]: task for task in c.manager.schedule_view()["tasks"]}
+    scheduler.get_jobs.assert_called_once_with()
+    assert tasks["plugins"]["next"] == first.astimezone().isoformat(timespec="seconds")
+    assert tasks["framework"]["enabled"] and not tasks["framework"]["next"]
+
+
+async def test_source_notes_keep_first_error_and_list_precedence(setup_page):
+    c, _ = setup_page
+    m = c.manager
+    m.custom_plugin_sources = [
+        {"plugin": "demo", "channel": "invalid"},
+        {"plugin": "demo", "repo": "bad"},
+    ]
+    m.white_plugin_list = ["DEMO"]
+    items = [{"name": "demo"}, {"name": "other"}]
+    m.source_view(items)
+    assert items[0]["custom"] and items[0]["source_note"] == "未知更新通道"
+    assert items[1]["source_note"] == "不在白名单内"
+    m.black_plugin_list = ["Demo"]
+    m.source_view(items)
+    assert items[0]["source_note"] == "黑名单已跳过"
+
+
+async def test_inventory_and_logs_discard_stale_source_together(setup_page):
+    c, call = setup_page
+    m = c.manager
+    m._fetch_text_cached = AsyncMock(return_value="")
+    c.checked["demo"] = c.updates["demo"] = {
+        "version": "1.0",
+        "online_version": "2.0",
+        "repository_url": "https://github.com/other/fork",
+        "commit_sha": "a" * 40,
+    }
+    plugin = m.context.get_registered_star("demo")
+    for version, available, repo, ref in [
+        ("V1.0", True, "other/fork", "a" * 40),
+        ("v1.1", False, "example/demo", "HEAD"),
+    ]:
+        plugin.version = version
+        item = c.inventory()["items"][0]
+        assert item["available"] is available and item["repository"] == repo
+        status, reply = await call("changelog", name="demo")
+        assert status == 200 and reply["ref"] == ref
+        assert f"/repos/{repo}/" in m._fetch_text_cached.await_args.args[1]
+
+
+async def test_failed_recheck_invalidates_previous_plan(setup_page):
+    c, call = setup_page
+    m = c.manager
+    c.plan_id = "old"
+    c.checked["demo"] = c.updates["demo"] = {"version": "1.0"}
+    c.notes = "old notes"
+    m.get_need_update_plugins_list = AsyncMock(side_effect=ValueError("offline"))
+    m._check_and_perform_updates = AsyncMock()
+    assert (await call("check"))[0] == 400
+    assert not c.plan_id and not c.checked and not c.updates and not c.notes
+    assert (await call("update", selected=["demo"], plan_id="old", confirmed=True))[
+        0
+    ] == 409
+    m._check_and_perform_updates.assert_not_awaited()
+
+
+async def test_dependency_preview_shared_by_page_and_command_and_rechecked(setup_page):
+    controller, call = setup_page
+    m = controller.manager
+    code, reply = await call("check")
+    state = reply["state"]
+    item = state["items"][0]
+    assert (
+        code == 200 and item["available"] and "待安装前确认" in item["dependency_note"]
+    )
+    assert "依赖待安装前确认" in reply["message"]
+    m._fetch_online_plugins.return_value["demo"]["dependencies"] = {"team/lib": ">=1"}
+    _, result = await call(
+        "update", selected=["demo"], plan_id=state["plan_id"], confirmed=True
+    )
+    assert "计划或来源已变化" in result["message"]
+    _, result = await call("check")
+    item = result["state"]["items"][0]
+    assert not item["available"] and "team/lib" in item["blocked"]
+    assert "team/lib" in result["message"]
+    m._download_archive.assert_not_awaited()
+    assert not m._maintenance.read()["backups"]
+
+
+async def test_market_registry_change_invalidates_plan_even_if_same_zip(setup_page):
+    c, call = setup_page
+    m = c.manager
+    source = {"install_method": "market", "registry_url": "https://a.test/list"}
+    client = await m._get_dashboard_client()
+    client.get_installed_plugins.return_value[0]["install_source"] = source
+    _, result = await call("check")
+    state = result["state"]
+    assert state["items"][0]["available"] and "https://a.test" not in json.dumps(state)
+    source["registry_url"] = "https://b.test/list"
+    _, result = await call(
+        "update", selected=["demo"], plan_id=state["plan_id"], confirmed=True
+    )
+    assert "计划或来源已变化" in result["message"]
+    m._download_archive.assert_not_awaited()
+
+
+async def test_concurrent_page_checks_never_replace_the_active_scan(setup_page):
+    c, call = setup_page
+    m = c.manager
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return m._fetch_online_plugins.return_value
+
+    m._fetch_online_plugins.side_effect = fetch
+    first = asyncio.create_task(call("check"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert (await call("check"))[0] == 409
+        assert not c.plan_id
+    finally:
+        release.set()
+        code, result = await first
+    assert code == 200 and c.plan_id == result["state"]["plan_id"]
+    m._fetch_online_plugins.assert_awaited_once()
+    m._download_archive.assert_not_awaited()
+
+
+async def test_page_revalidates_selection_and_requires_exact_backup_id(setup_page):
+    c, call = setup_page
+    m = c.manager
+    status, reply = await call("backup", name="demo")
+    assert status == 200
+    entry = reply["state"]["backups"][0]
+    for name, identifier in [("other", entry["id"]), ("demo", entry["version"])]:
+        status, _ = await call("rollback", name=name, id=identifier, confirmed=True)
+        assert status == 400
+    m.context._star_manager.install_plugin_from_file.assert_not_awaited()
+
+    c.plan_id = "plan"
+    c.updates["demo"] = {"version": "1.0"}
+    m.context.get_all_stars = Mock(return_value=[])
+    m._check_and_perform_updates = AsyncMock()
+    status, _ = await call("update", selected=["demo"], plan_id="plan", confirmed=True)
+    assert status == 400
+    m._check_and_perform_updates.assert_not_awaited()

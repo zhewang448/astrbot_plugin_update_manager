@@ -69,7 +69,18 @@ async def test_framework_update_uses_dashboard_progress_endpoints():
             {
                 "status": "success",
                 "message": "ReleaseInfo(version='v4.28.0')",
-                "data": {"version": "v4.27.4", "has_new_version": True},
+                "data": {"version": "4.27.4", "has_new_version": True},
+            },
+            {
+                "status": "ok",
+                "data": [
+                    {"tag_name": "4.31.0"},
+                    {"tag_name": "V4.30.0"},
+                    {"tag_name": " v4.30.0 "},
+                    {"tag_name": "v4.29.0-beta.2"},
+                    {"tag_name": "v4.27.5"},
+                    {"tag_name": "v4.28.0", "body": "正式版"},
+                ],
             },
             {"status": "ok", "data": {"id": "progress-1"}},
             {
@@ -81,11 +92,12 @@ async def test_framework_update_uses_dashboard_progress_endpoints():
 
     check = await client.check_astrbot_update()
     progress_id = await client.start_astrbot_update(
-        proxy="https://proxy.example", reboot=False
+        version=check["target_version"], proxy="https://proxy.example", reboot=False
     )
     progress = await client.get_astrbot_update_progress(progress_id)
 
     assert check["has_new_version"] is True
+    assert check["target_release"] == {"version": "v4.28.0", "notes": "正式版"}
     assert check["message"] == "ReleaseInfo(version='v4.28.0')"
     assert progress_id == "progress-1"
     assert progress["status"] == "success"
@@ -96,12 +108,17 @@ async def test_framework_update_uses_dashboard_progress_endpoints():
             {"headers": {"Authorization": "Bearer test-token"}, "json": None},
         ),
         (
+            "GET",
+            "http://localhost/api/update/releases",
+            {"headers": {"Authorization": "Bearer test-token"}, "json": None},
+        ),
+        (
             "POST",
             "http://localhost/api/update/do",
             {
                 "headers": {"Authorization": "Bearer test-token"},
                 "json": {
-                    "version": "latest",
+                    "version": "v4.28.0",
                     "proxy": "https://proxy.example",
                     "reboot": False,
                 },
@@ -117,6 +134,59 @@ async def test_framework_update_uses_dashboard_progress_endpoints():
             },
         ),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [True, False])
+async def test_no_update_fetches_releases_only_for_preview(preview):
+    client = build_client(
+        [
+            {"status": "ok", "data": {"version": "v4.30.5", "has_new_version": False}},
+            {"status": "ok", "data": [{"tag_name": "v4.30.5-rc.1"}]},
+        ]
+    )
+    result = await client.check_astrbot_update(include_prerelease=preview)
+    assert not result["has_new_version"]
+    assert len(client._session.calls) == (2 if preview else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [True, False])
+@pytest.mark.parametrize("status", ["ok", "error"])
+async def test_unconfirmed_update_does_not_retry_or_use_latest(preview, status):
+    client = build_client(
+        [
+            {"status": "ok", "data": {"version": "v4.30.5", "has_new_version": True}},
+            {
+                "status": status,
+                "data": [
+                    {"tag_name": "latest"},
+                    {"tag_name": 42},
+                    {"tag_name": "4.31.1"},
+                    {"tag_name": "V4.31.0"},
+                    {"tag_name": "v4.30.5"},
+                    {"tag_name": "4.30.4"},
+                ],
+            },
+        ]
+    )
+    with pytest.raises(ValueError if status == "ok" else RuntimeError):
+        await client.check_astrbot_update(include_prerelease=preview)
+    assert [(verb, url) for verb, url, _ in client._session.calls] == [
+        ("GET", client.core_update_check_url),
+        ("GET", client.core_update_releases_url),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version", ["", "latest", None, "v4.31.0+bad/tag", "4.31.0", "V4.31.0", " v4.31.0 "]
+)
+async def test_dashboard_requires_explicit_release_tag(version):
+    client = build_client([])
+    with pytest.raises(ValueError):
+        await client.start_astrbot_update(version=version)
+    assert not client._session.calls
 
 
 @pytest.mark.asyncio
@@ -247,9 +317,7 @@ def test_astrbot_update_commands_check_before_starting_update():
 
     assert "astrbot_update_enabled" in ast.get_source_segment(source, check_command)
     assert "astrbot_update_enabled" in ast.get_source_segment(source, update_command)
-    assert "get_astrbot_update_release" in ast.get_source_segment(
-        source, check_command
-    )
+    assert "framework_check" in ast.get_source_segment(source, check_command)
 
     calls = [
         (node.lineno, node.value.func.attr)
@@ -257,12 +325,12 @@ def test_astrbot_update_commands_check_before_starting_update():
         if isinstance(node, ast.Await)
         and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Attribute)
-        and node.value.func.attr in {"check_astrbot_update", "start_astrbot_update"}
+        and node.value.func.attr in {"framework_check", "start_astrbot_update"}
     ]
     assert calls == [
         (
-            min(line for line, name in calls if name == "check_astrbot_update"),
-            "check_astrbot_update",
+            min(line for line, name in calls if name == "framework_check"),
+            "framework_check",
         ),
         (
             min(line for line, name in calls if name == "start_astrbot_update"),
@@ -295,12 +363,17 @@ def test_astrbot_update_commands_check_before_starting_update():
         source, functions["_scheduled_astrbot_update"]
     )
     assert "astrbot_changelog_forward_threshold" in check_command_source
-    assert "forward_result_text = truncate_text(result_text, MAX_TOTAL_CHANGELOG_CHARS)" in ast.unparse(check_command)
+    assert (
+        "forward_result_text = truncate_text(result_text, MAX_TOTAL_CHANGELOG_CHARS)"
+        in ast.unparse(check_command)
+    )
     assert "event.chain_result" in check_command_source
-    assert "truncate_text(notes, MAX_TOTAL_CHANGELOG_CHARS)" in check_command_source
+    assert (
+        "truncate_text(result_text, MAX_TOTAL_CHANGELOG_CHARS)" in check_command_source
+    )
     assert "_send_astrbot_changelog" in update_command_source
     assert "_send_astrbot_changelog" in scheduled_update_source
-    assert "get_astrbot_update_release" in update_helper_source
+    assert '"latest"' not in update_helper_source
     assert framework_schema["schedule_mode"]["default"] == "interval"
     assert framework_schema["interval_hours"]["default"] == 24
     assert framework_schema["check_weekdays"]["default"] == [
@@ -315,7 +388,9 @@ def test_astrbot_update_commands_check_before_starting_update():
     assert framework_schema["check_times"]["default"] == ["04:00"]
     assert framework_schema["check_on_startup"]["default"] is False
     assert schema["notifications"]["items"]["update_report_fields"]["default"] == [
-        "display_name", "plugin_id", "version"
+        "display_name",
+        "plugin_id",
+        "version",
     ]
 
     scheduler = functions["_initialize_scheduler"]

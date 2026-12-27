@@ -83,6 +83,8 @@ class MarketIndex:
     by_repo: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_author_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    strict: bool = False
+    conflicts: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,16 @@ def format_update_report(updates: list[dict[str, Any]], selected_fields: object)
 
 def normalize_author(value: object) -> str:
     return str(value or "").strip().lower()
+
+
+def plugin_identity(author: object, name: object) -> str:
+    """Return the canonical package ID, never a guessed repository identity."""
+    if not isinstance(author, str) or not isinstance(name, str):
+        return ""
+    author, name = author.strip(), name.strip()
+    if not author or not name or re.search(r"[/\x00-\x1f\x7f]", author + name):
+        return ""
+    return f"{author}/{name}".lower()
 
 
 def _canonical_github_owner(owner: str) -> str:
@@ -356,7 +368,7 @@ def parse_custom_source_bindings(
     return bindings, claimed_plugins, errors
 
 
-def parse_plugin_metadata(value: object) -> dict[str, str]:
+def parse_plugin_metadata(value: object) -> dict[str, Any]:
     """解析远端插件 metadata.yaml，并提取更新检查所需字段。"""
     try:
         data = yaml.safe_load(str(value or ""))
@@ -393,6 +405,8 @@ def parse_plugin_metadata(value: object) -> dict[str, str]:
     return {
         "name": name,
         "version": version,
+        # Unlike a market listing this is the actual manifest for the commit.
+        "dependencies": data.get("dependencies", {}),
         **optional_fields,
     }
 
@@ -437,8 +451,29 @@ def _iter_market_entries(market_data: object):
 
 
 def build_market_index(market_data: object) -> MarketIndex:
-    index = MarketIndex()
+    meta = market_data.get("$meta") if isinstance(market_data, dict) else None
+    strict = isinstance(meta, dict) and "schema_version" in meta
+    if strict and (
+        type(meta["schema_version"]) is not int or meta["schema_version"] != 1
+    ):
+        raise ValueError("不支持的插件市场格式版本")
+    index = MarketIndex(strict=strict)
     for fallback_id, raw_entry in _iter_market_entries(market_data):
+        if strict:
+            # Schema v1: only author/name is authoritative. A bare root key
+            # can stand in for a missing name; reserved client IDs cannot.
+            author = raw_entry.get("author")
+            name = raw_entry.get("name", fallback_id if "/" not in fallback_id else "")
+            identity = plugin_identity(author, name)
+            if not identity:
+                continue
+            if fallback_id not in (name, f"{author}/{name}") or identity in index.by_id:
+                index.conflicts.add(identity)
+                continue
+            index.by_id[identity] = [
+                {**raw_entry, "name": name, "_market_id": f"{author}/{name}"}
+            ]
+            continue
         market_id = str(
             raw_entry.get("market_plugin_id")
             or raw_entry.get("plugin_id")
@@ -454,6 +489,10 @@ def build_market_index(market_data: object) -> MarketIndex:
             **raw_entry,
             "name": name,
             "author": author,
+            "_manifest_id": plugin_identity(
+                raw_entry.get("author") or (key_author if key_name == name else ""),
+                name,
+            ),
             "_market_id": market_id,
         }
 
@@ -505,7 +544,61 @@ def _resolve_candidates(
 def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> MarketMatch:
     source = local_plugin.get("install_source") or {}
     repo = normalize_repo(source.get("repo") or local_plugin.get("repo"))
-    market_id = str(source.get("market_plugin_id") or "").strip().casefold()
+    saved_id = str(source.get("market_plugin_id") or "").strip()
+    if index.strict:
+        name = str(local_plugin.get("name") or "").strip().lower()
+        local_id = plugin_identity(local_plugin.get("author"), name)
+        identity = saved_id.lower()
+        if not identity or identity == name:
+            identity = local_id
+        if (
+            identity in index.conflicts
+            or (local_id and identity != local_id)
+            or (identity and identity.partition("/")[2] != name)
+        ):
+            return MarketMatch(status="source_conflict")
+        candidates = index.by_id.get(identity)
+        if not candidates:
+            return MarketMatch(status="not_found")
+        entry = candidates[0]
+        if repo and normalize_repo(entry.get("repo")) != repo:
+            return MarketMatch(status="source_conflict")
+        return MarketMatch(
+            status="matched",
+            entry=entry,
+            matched_by="install_source" if saved_id else "author_name",
+        )
+    result = _legacy_market_entry(local_plugin, index, repo, saved_id.casefold())
+    entry = result.entry
+    if not entry:
+        return result
+    # A legacy alias can locate a candidate, not authorize a different
+    # package at the same repository. Some old records only have a repo
+    # owner as a key, not a declared metadata.author.
+    expected = plugin_identity(local_plugin.get("author"), local_plugin.get("name"))
+    actual = entry["_manifest_id"]
+    if expected and actual and expected != actual and (repo or saved_id):
+        return MarketMatch(status="source_conflict")
+    if "/" in saved_id and saved_id.lower() != actual:
+        # Known pre-migration GitHub account IDs were aliases, not authors.
+        owner, _, saved_name = saved_id.lower().partition("/")
+        github = parse_github_repo_url(entry.get("repo"))
+        known_alias = (
+            github
+            and _canonical_github_owner(owner).lower() == github[0].lower()
+            and github[0].lower()
+            in {new.lower() for new in _GITHUB_OWNER_RENAMES.values()}
+            and saved_name == entry["name"].lower()
+            and result.matched_by == "install_source"
+        )
+        if not known_alias:
+            return MarketMatch(status="source_conflict")
+    return result
+
+
+def _legacy_market_entry(
+    local_plugin: dict[str, Any], index: MarketIndex, repo: str, market_id: str
+) -> MarketMatch:
     if market_id:
         candidates = index.by_id.get(market_id, [])
         result = _resolve_candidates(

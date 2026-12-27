@@ -145,7 +145,7 @@ class _SourceLookup:
     PLUGIN_NAME,
     "bushikq",
     "检查、备份、更新与回滚 AstrBot 插件，支持定时维护和框架更新",
-    "3.1.0",
+    "3.2.0",
 )
 class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star):
     _maintenance: MaintenanceStore | None = None

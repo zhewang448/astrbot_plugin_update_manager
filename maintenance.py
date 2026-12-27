@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
+import os
 import tempfile
+from collections.abc import Iterator
 from urllib.parse import urlparse
 import json
 import platform
@@ -17,9 +20,58 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import aiohttp
 import yaml
-from .plugin_utils import apply_github_proxy, normalize_repo
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
+
+from .dashboard_client import get_astrbot_version
+from .plugin_utils import apply_github_proxy, normalize_repo, plugin_identity
+
+
+def _check_identity(
+    name: str, author: object, expected: str = "", *, required: bool = False
+) -> str:
+    """Allow incomplete inventory records, but never incomplete package metadata."""
+    if not required and (author is None or author == ""):
+        return expected
+    identity = plugin_identity(author, name)
+    if not identity or (expected and identity != expected):
+        raise ValueError("插件身份无效或作者与原插件不一致，请核对 author/name")
+    return identity
+
+
+def _registered_identity(plugin, name: str, expected: str = "") -> str:
+    if plugin.name != name:
+        raise ValueError("已加载插件的名称与预期不一致")
+    return _check_identity(name, getattr(plugin, "author", None), expected)
+
+
+def _verify_installation(installed, plan: dict, expected: str) -> str:
+    identity = _registered_identity(installed, plan["name"], expected)
+    version = plan.get("version")
+    if version and str(installed.version).lstrip("vV") != version.lstrip("vV"):
+        raise ValueError("插件版本在检查后发生变化，请重新检查")
+    if plan.get("root_dir_name") and installed.root_dir_name != plan["root_dir_name"]:
+        raise ValueError("安装目录发生变化，请重新检查")
+    return identity
+
+
+def _package_identity(info: dict, plugin: dict, expected: str, repository: str) -> str:
+    """Verify either a staged repository or the already inspected ZIP against a plan."""
+    if info.get("name") != plugin["name"]:
+        raise ValueError("安装包插件名和本地插件名不一致")
+    identity = _check_identity(
+        plugin["name"], info.get("author"), expected, required=True
+    )
+    if (
+        info.get("repo")
+        and repository
+        and normalize_repo(info["repo"]) != normalize_repo(repository)
+    ):
+        raise ValueError("安装包的仓库与确认的来源不一致")
+    target = plugin.get("online_version")
+    if target and str(info.get("version")).lstrip("vV") != target.lstrip("vV"):
+        raise ValueError("安装包版本与检查结果不一致，请重新检查")
+    return identity
 
 
 def compatibility_error(metadata: dict) -> str:
@@ -37,12 +89,11 @@ def compatibility_error(metadata: dict) -> str:
             continue
         product = "AstrBot" if key == "astrbot_version" else "Python"
         try:
-            if product == "AstrBot":
-                from astrbot.core.config.default import VERSION
-
-                installed = str(VERSION)
-            else:
-                installed = platform.python_version()
+            installed = (
+                get_astrbot_version()
+                if product == "AstrBot"
+                else platform.python_version()
+            )
             if not SpecifierSet(spec).contains(Version(installed), prereleases=True):
                 return f"{product} {installed} 不满足版本要求 {spec}"
         except (ImportError, ValueError):
@@ -115,7 +166,25 @@ class MaintenanceStore:
     def record(
         self, action: str, name: str, version: str, target: str, ok: bool, message: str
     ) -> None:
-        state = self.read()
+        self._record(self.read(), action, name, version, target, ok, message)
+
+    def finish_framework(self, state: dict, ok: bool, message: str) -> None:
+        """Commit the terminal result and remove its progress marker atomically."""
+        state.pop("progress_id", None)
+        state.pop("progress_pid", None)
+        before, after = state.pop("progress_versions", ["", ""])
+        self._record(state, "framework", "AstrBot", before, after, ok, message)
+
+    def _record(
+        self,
+        state: dict,
+        action: str,
+        name: str,
+        version: str,
+        target: str,
+        ok: bool,
+        message: str,
+    ) -> None:
         # Avoid persisting signed download URLs or tokens in errors.
         message = re.sub(r"https?://\S+", "[URL]", message, flags=re.I)
         state["history"].insert(
@@ -141,6 +210,31 @@ class MaintenanceStore:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    @staticmethod
+    def _source_files(source: Path) -> Iterator[Path]:
+        """Prune ignored trees before descent, without following any links."""
+        pending = [source]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for item in entries:
+                    if item.name in {
+                        ".git",
+                        "__pycache__",
+                        ".pytest_cache",
+                        ".ruff_cache",
+                    }:
+                        continue
+                    path = Path(item.path)
+                    if item.is_symlink() or path.resolve(strict=True) != path:
+                        raise ValueError("插件包含链接目录或文件，无法安全备份")
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif item.is_file(follow_symlinks=False) and path.suffix not in (
+                        ".pyc",
+                        ".pyo",
+                    ):
+                        yield path
+
     def capture(
         self,
         base: Path,
@@ -148,6 +242,7 @@ class MaintenanceStore:
         name: str,
         version: str,
         *,
+        expected_identity: str = "",
         defer_rotation: bool = False,
     ) -> dict:
         """Archive one installed plugin and retire old snapshots after commit.
@@ -157,6 +252,7 @@ class MaintenanceStore:
             directory: Registered relative directory name.
             name: Expected plugin metadata name.
             version: Registered version to verify.
+            expected_identity: Known author/name of the registered plugin or plan.
             defer_rotation: Keep the requested rollback snapshot until restoration succeeds.
 
         Returns:
@@ -202,31 +298,28 @@ class MaintenanceStore:
             raise ValueError("本地元数据缺少有效的版本、作者或描述，框架无法从备份恢复")
         if str(metadata.get("version", "")).lstrip("vV") != version.lstrip("vV"):
             raise ValueError("磁盘和已加载插件版本不一致，请先重载")
+        identity = _check_identity(
+            name, metadata["author"], expected_identity, required=True
+        )
         self.backups.mkdir(parents=True, exist_ok=True)
         identifier = uuid4().hex
         archive = self.backups / f"{identifier}.zip"
         try:
             with ZipFile(archive, "x", compression=ZIP_DEFLATED) as output:
-                for path in source.rglob("*"):
+                for path in self._source_files(source):
                     relative = path.relative_to(source)
-                    if any(
-                        part in {"__pycache__", ".pytest_cache", ".ruff_cache", ".git"}
-                        for part in relative.parts
-                    ):
-                        continue
-                    if path.is_symlink() or path.resolve(strict=True) != path:
-                        raise ValueError("插件包含链接目录或文件，无法安全备份")
-                    if path.is_file() and path.suffix not in (".pyc", ".pyo"):
-                        output.write(path, f"{directory}/{relative.as_posix()}")
+                    output.write(path, f"{directory}/{relative.as_posix()}")
             with ZipFile(archive) as check:
-                if (
-                    check.testzip()
-                    or f"{directory}/{info.name}" not in check.namelist()
-                ):
+                try:
+                    check.getinfo(f"{directory}/{info.name}")
+                except KeyError as exc:
+                    raise ValueError("备份校验失败") from exc
+                if check.testzip():
                     raise ValueError("备份校验失败")
             entry = {
                 "id": identifier,
                 "name": name,
+                "plugin_id": identity,
                 "version": version,
                 "directory": directory,
                 "time": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -234,12 +327,13 @@ class MaintenanceStore:
                 "sha256": self._digest(archive),
             }
             state["backups"].insert(0, entry)
+            expired = [] if defer_rotation else self._prune(state, name)
             self.save(state)
         except BaseException:
             archive.unlink(missing_ok=True)
             raise
-        if not defer_rotation:
-            self.rotate(name)
+        # Never remove a previous archive before the new index is durable.
+        self._remove_expired(expired)
         return entry
 
     def rotate(self, name: str) -> None:
@@ -249,11 +343,25 @@ class MaintenanceStore:
             name: Installed plugin whose older backups can now be retired.
         """
         state = self.read()
-        expired = [row for row in state["backups"] if row["name"] == name][self.keep :]
-        if not expired:
-            return
-        state["backups"] = [row for row in state["backups"] if row not in expired]
-        self.save(state)
+        expired = self._prune(state, name)
+        if expired:
+            self.save(state)
+            self._remove_expired(expired)
+
+    def _prune(self, state: dict, name: str) -> list[dict]:
+        kept, expired = [], []
+        count = 0
+        for row in state["backups"]:
+            if row["name"] == name:
+                count += 1
+                if count > self.keep:
+                    expired.append(row)
+                    continue
+            kept.append(row)
+        state["backups"] = kept
+        return expired
+
+    def _remove_expired(self, expired: list[dict]) -> None:
         for row in expired:
             if re.fullmatch(r"[0-9a-f]{32}", row["id"]):
                 (self.backups / f"{row['id']}.zip").unlink(missing_ok=True)
@@ -329,12 +437,18 @@ class MaintenanceStore:
             )
         return message
 
-    def stage(self, entry: dict, destination: Path) -> None:
+    def stage(
+        self, entry: dict, destination: Path, *, expected_identity: str = ""
+    ) -> str:
         """Copy a verified snapshot for AstrBot's consuming ZIP installer.
 
         Args:
             entry: Stored snapshot, selected by name and backup ID.
             destination: Private temporary archive path.
+            expected_identity: Installed identity, if available.
+
+        Returns:
+            Verified archive identity, including for old snapshots without plugin_id.
 
         Raises:
             ValueError: The ID, checksum or archived metadata is inconsistent.
@@ -350,16 +464,27 @@ class MaintenanceStore:
         with ZipFile(destination) as archive:
             for filename in ("metadata.yaml", "metadata.yml"):
                 key = f"{entry['directory']}/{filename}"
-                if key in archive.namelist():
-                    info = yaml.safe_load(archive.read(key))
-                    if info.get("name") != entry["name"] or str(
-                        info.get("version")
-                    ).lstrip("vV") != entry["version"].lstrip("vV"):
-                        break
-                    error = compatibility_error(info)
-                    if error:
-                        raise ValueError(error)
-                    return
+                try:
+                    member = archive.getinfo(key)
+                except KeyError:
+                    continue
+                info = yaml.safe_load(archive.read(member))
+                if (
+                    not isinstance(info, dict)
+                    or info.get("name") != entry["name"]
+                    or str(info.get("version")).lstrip("vV")
+                    != entry["version"].lstrip("vV")
+                ):
+                    break
+                identity = _check_identity(
+                    entry["name"], info.get("author"), expected_identity, required=True
+                )
+                if "plugin_id" in entry and identity != entry["plugin_id"]:
+                    raise ValueError("备份中插件身份与维护记录不符")
+                error = compatibility_error(info)
+                if error:
+                    raise ValueError(error)
+                return identity
         raise ValueError("备份中的插件身份或版本无效")
 
 
@@ -391,6 +516,18 @@ class MaintenanceActions:
         if len(matches) != 1:
             raise ValueError("未找到唯一匹配的已安装第三方插件，请使用完整插件名")
         return matches[0]
+
+    def _failed_identity(self, name: str, directory: str, expected: str = "") -> str:
+        """Failed plugins have no registered star; compare any known local metadata."""
+        failed = getattr(self.context._star_manager, "failed_plugin_dict", {})
+        record = failed.get(directory) if isinstance(failed, dict) else None
+        if isinstance(record, dict):
+            if record.get("reserved") or (
+                record.get("name") and record["name"] != name
+            ):
+                raise ValueError("加载失败的插件身份与预期不一致")
+            return _check_identity(name, record.get("author"), expected)
+        return expected
 
     async def set_plugin_lock(self, name: str, version: str | None = None) -> str:
         """Pin the installed version, or remove a stale pin even after uninstall.
@@ -435,6 +572,7 @@ class MaintenanceActions:
                 plugin.root_dir_name,
                 name,
                 str(plugin.version),
+                expected_identity=_registered_identity(plugin, name),
             )
             self._maintenance.record(
                 "backup", name, entry["version"], "", True, "源码备份完成"
@@ -486,11 +624,21 @@ class MaintenanceActions:
             ):
                 raise ValueError("插件未安装或已更换目录，无法安全地原位恢复")
             current = str(installed.version) if installed else ""
+            identity = (
+                _registered_identity(installed, name)
+                if installed
+                else self._failed_identity(name, entry["directory"])
+            )
             try:
                 with tempfile.TemporaryDirectory(dir=self._maintenance.root) as tmp:
                     archive = Path(tmp) / "restore.zip"
                     # Preserve both archives if rollback fails, even when retention is one.
-                    await asyncio.to_thread(self._maintenance.stage, entry, archive)
+                    identity = await asyncio.to_thread(
+                        self._maintenance.stage,
+                        entry,
+                        archive,
+                        expected_identity=identity,
+                    )
                     if installed:
                         await asyncio.to_thread(
                             self._maintenance.capture,
@@ -498,6 +646,7 @@ class MaintenanceActions:
                             installed.root_dir_name,
                             name,
                             current,
+                            expected_identity=identity,
                             defer_rotation=True,
                         )
                     await manager.install_plugin_from_file(str(archive))
@@ -506,6 +655,7 @@ class MaintenanceActions:
                         "version"
                     ].lstrip("vV"):
                         raise RuntimeError("插件恢复后的版本核验失败")
+                    _registered_identity(restored, name, identity)
                     await asyncio.to_thread(self._maintenance.rotate, name)
             except Exception as exc:
                 self._maintenance.record(
@@ -578,13 +728,14 @@ class MaintenanceActions:
         return info
 
     async def _install_repository(
-        self, repo_url: str, plugin: dict | None = None
+        self, repo_url: str, plugin: dict | None = None, *, expected_identity: str = ""
     ) -> dict | None:
         """Stage a repository once and prevent implicit replacement by an install command.
 
         Args:
             repo_url: AstrBot-supported repository URL.
             plugin: Confirmed marketplace update, or None for a fresh install.
+            expected_identity: Original author/name verified during backup.
 
         Returns:
             Native installation result.
@@ -607,9 +758,12 @@ class MaintenanceActions:
                 if plugin
                 else self.proxy_address
             )
-            path = await manager._updater.install(
-                repo_url, proxy, target_dir=Path(tmp) / "plugin"
-            )
+            options = {"target_dir": Path(tmp) / "plugin"}
+            if plugin and plugin.get("download_url"):
+                options["download_url"] = apply_github_proxy(
+                    plugin["download_url"], proxy
+                )
+            path = await manager._updater.install(repo_url, proxy, **options)
             info = (
                 await asyncio.to_thread(manager._updater.inspect_plugin_directory, path)
             )["metadata"]
@@ -622,28 +776,33 @@ class MaintenanceActions:
             async with manager._pm_lock:
                 if name in self.maintenance_snapshot()["locks"]:
                     raise ValueError("插件版本已锁定，请先解除锁定")
+                install = manager._install_plugin_from_directory
                 if plugin:
-                    if name != plugin["name"] or (
-                        info.get("repo")
-                        and normalize_repo(info["repo"]) != normalize_repo(repo_url)
-                    ):
-                        raise ValueError("安装包身份与确认的插件来源不一致")
-                    target = plugin.get("online_version")
-                    if target and str(info["version"]).lstrip("vV") != target.lstrip(
-                        "vV"
-                    ):
-                        raise ValueError("安装包版本与检查结果不一致，请重新检查")
-                    installed = self._installed_plugin(name)
-                    if str(installed.version).lstrip("vV") != plugin["version"].lstrip(
-                        "vV"
-                    ):
-                        raise ValueError("本地版本已变化，请重新检查")
+                    identity = _check_identity(
+                        plugin["name"], plugin.get("author"), expected_identity
+                    )
+                    identity = _package_identity(info, plugin, identity, repo_url)
+                    if plugin.get("failed"):
+                        directory = plugin["root_dir_name"]
+                        if (
+                            not directory
+                            or directory in {".", ".."}
+                            or Path(directory).name != directory
+                            or directory not in manager.failed_plugin_dict
+                        ):
+                            raise ValueError("异常插件目录已变化，请重新检查")
+                        self._failed_identity(name, directory, identity)
+                        return await install(str(path), failed_dir_name=directory)
+                    installed = self._installed_plugin(plugin["name"])
+                    _verify_installation(installed, plugin, identity)
+                    if "expected_plugin" in inspect.signature(install).parameters:
+                        return await install(str(path), expected_plugin=installed)
                 elif (
                     self.context.get_registered_star(name)
                     or (Path(manager.plugin_store_path) / name).exists()
                 ):
                     raise ValueError("该插件已存在，请改用重新安装插件或修复插件")
-                return await manager._install_plugin_from_directory(str(path))
+                return await install(str(path))
 
     async def _perform_plugin_change(
         self, plugin: dict, action: str, *, archive: Path | None = None
@@ -669,38 +828,34 @@ class MaintenanceActions:
         entry = None
         store = self._maintenance
         try:
+            identity = _check_identity(name, plugin.get("author"))
             with tempfile.TemporaryDirectory(dir=store.root) as tmp:
-                if not plugin.get("failed"):
+                if plugin.get("failed"):
+                    if archive is not None:
+                        raise ValueError("加载失败的插件须通过修复流程安装")
+                    identity = self._failed_identity(
+                        name, plugin["root_dir_name"], identity
+                    )
+                else:
                     installed = self._installed_plugin(name)
-                    if version and str(installed.version).lstrip(
-                        "vV"
-                    ) != version.lstrip("vV"):
-                        raise ValueError("插件版本在检查后发生变化，请重新检查")
-                    if (
-                        plugin.get("root_dir_name")
-                        and installed.root_dir_name != plugin["root_dir_name"]
-                    ):
-                        raise ValueError("安装目录发生变化，请重新检查")
-                    if archive is None and plugin.get("download_url"):
+                    identity = _verify_installation(installed, plugin, identity)
+                    if archive is not None:
+                        info = plugin.get("archive_metadata")
+                        if not isinstance(info, dict):
+                            raise ValueError(
+                                "缺少已检查的安装包元数据，无法核对插件身份"
+                            )
+                    elif plugin.get("download_url"):
                         archive = Path(tmp) / "update.zip"
                         url = apply_github_proxy(
                             plugin["download_url"],
                             plugin.get("proxy", self.proxy_address),
                         )
                         info = await self._download_archive(url, archive)
-                        if info.get("name") != name:
-                            raise ValueError("安装包插件名和本地插件名不一致")
-                        if (
-                            info.get("repo")
-                            and plugin.get("repository_url")
-                            and normalize_repo(info["repo"])
-                            != normalize_repo(plugin["repository_url"])
-                        ):
-                            raise ValueError("安装包的仓库与确认的来源不一致")
-                        if target and str(info["version"]).lstrip(
-                            "vV"
-                        ) != target.lstrip("vV"):
-                            raise ValueError("安装包版本与检查结果不一致，请重新检查")
+                    if archive is not None:
+                        identity = _package_identity(
+                            info, plugin, identity, plugin.get("repository_url", "")
+                        )
                         target = str(info["version"])
                     entry = await asyncio.to_thread(
                         store.capture,
@@ -708,11 +863,29 @@ class MaintenanceActions:
                         installed.root_dir_name,
                         name,
                         str(installed.version),
+                        expected_identity=identity,
                     )
+                    identity = entry["plugin_id"]
                 if archive:
                     await manager.install_plugin_from_file(str(archive))
+                elif plugin.get("failed") and (
+                    hasattr(manager, "_install_plugin_from_directory")
+                    and "failed_dir_name"
+                    in inspect.signature(
+                        manager._install_plugin_from_directory
+                    ).parameters
+                ):
+                    # A failed installation has no expected_plugin object.
+                    # Inspect the same staged files that Core will install.
+                    await self._install_repository(
+                        plugin.get("repository_url", ""),
+                        plugin,
+                        expected_identity=identity,
+                    )
                 elif not plugin.get("failed") and plugin.get("repository_url"):
-                    await self._install_repository(plugin["repository_url"], plugin)
+                    await self._install_repository(
+                        plugin["repository_url"], plugin, expected_identity=identity
+                    )
                 else:
                     await self._apply_plugin_update(plugin)
                 current = self.context.get_registered_star(name)
@@ -720,6 +893,7 @@ class MaintenanceActions:
                     target and str(current.version).lstrip("vV") != target.lstrip("vV")
                 ):
                     raise RuntimeError("更新后未能确认目标版本已加载")
+                _registered_identity(current, name, identity)
                 target = str(current.version)
         except Exception as exc:
             error = str(exc)
@@ -730,16 +904,23 @@ class MaintenanceActions:
                         raise RuntimeError("目录名与插件名不同，需手动恢复")
                     if current and current.root_dir_name != entry["directory"]:
                         raise RuntimeError("安装目录已改变，需手动恢复")
+                    if current:
+                        _registered_identity(current, name, identity)
+                    else:
+                        self._failed_identity(name, entry["directory"], identity)
                     # AstrBot already restores source when its transactional installer fails.
                     # Retry from our verified snapshot only if registration was not restored.
                     if not current or str(current.version) != entry["version"]:
                         with tempfile.TemporaryDirectory(dir=store.root) as tmp:
                             recovery = Path(tmp) / "recovery.zip"
-                            await asyncio.to_thread(store.stage, entry, recovery)
+                            await asyncio.to_thread(
+                                store.stage, entry, recovery, expected_identity=identity
+                            )
                             await manager.install_plugin_from_file(str(recovery))
                         current = self.context.get_registered_star(name)
                         if not current or str(current.version) != entry["version"]:
                             raise RuntimeError("恢复版本核验失败")
+                        _registered_identity(current, name, identity)
                         error += "。已恢复更新前源码，依赖和数据库未回滚"
                     else:
                         error += "。仍为原版本，已保留更新前备份"

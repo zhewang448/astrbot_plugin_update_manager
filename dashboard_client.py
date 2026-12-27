@@ -13,18 +13,38 @@ from astrbot.core.star.context import Context
 
 
 _VERSION_RE = re.compile(
-    r"^([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+.+)?$"
+    r"[vV]?([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
+
+
+def get_astrbot_version() -> str:
+    """Read the running backend version, not the separately installed WebUI."""
+    try:
+        from astrbot.api.util import get_astrbot_version as get_version
+    except ImportError:
+        try:
+            from astrbot.core.config.default import VERSION
+        except ImportError:
+            return ""
+        return str(VERSION)
+    return str(get_version())
+
+
+def framework_install_blocked() -> str:
+    """Mirror Dashboard's installation restrictions without starting a task."""
+    if os.environ.get("ASTRBOT_DESKTOP_MANAGED") == "1":
+        return "当前由 AstrBot 桌面客户端托管，请在桌面客户端中更新。"
+    if os.environ.get("ASTRBOT_CLI") == "1":
+        return "当前通过 CLI 启动，请停止 AstrBot 后使用原安装方式（uv 或 pip）更新。"
+    return ""
 
 
 def _compare_versions(left: object, right: object) -> int | None:
     """按 AstrBot 的 SemVer 规则比较版本；格式无效时返回 None。"""
 
     def split(value: object) -> tuple[list[int], list[int | str] | None] | None:
-        normalized = str(value or "").strip()
-        if normalized.startswith(("v", "V")):
-            normalized = normalized[1:]
-        match = _VERSION_RE.fullmatch(normalized)
+        match = _VERSION_RE.fullmatch(value) if isinstance(value, str) else None
         if not match:
             return None
         prerelease = match.group(2)
@@ -71,12 +91,21 @@ def _compare_versions(left: object, right: object) -> int | None:
     return 0
 
 
-def _is_prerelease(value: object) -> bool:
-    normalized = str(value or "").strip()
-    if normalized.startswith(("v", "V")):
-        normalized = normalized[1:]
-    match = _VERSION_RE.fullmatch(normalized)
-    return bool(match and match.group(2))
+def _release_tag(value: object) -> re.Match[str] | None:
+    """The host only treats an original lowercase-v tag as a release, not a SHA."""
+    if not isinstance(value, str) or not value.startswith("v"):
+        return None
+    return _VERSION_RE.fullmatch(value)
+
+
+def is_framework_upgrade(current: str, target: str, include_prerelease: bool) -> bool:
+    """Accept only an exact, newer release tag on the selected channel."""
+    match = _release_tag(target)
+    return bool(
+        match
+        and (include_prerelease or not match.group(2))
+        and _compare_versions(target, current) == 1
+    )
 
 
 class DashboardClient:
@@ -166,24 +195,23 @@ class DashboardClient:
     async def check_astrbot_update(
         self, *, include_prerelease: bool = False
     ) -> dict[str, Any]:
-        """检查 AstrBot 框架是否有可用更新。"""
+        """每次检查最多读取一次发行列表，锁定与通道对应的实际版本标签。"""
         body = await self._request("GET", self.core_update_check_url)
         data = body.get("data")
-        if not isinstance(data, dict):
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("has_new_version"), bool)
+            or not isinstance(data.get("version"), str)
+            or not _VERSION_RE.fullmatch(data["version"])
+        ):
             raise RuntimeError("Dashboard 返回了无效的框架更新检查结果")
         result = {**data, "message": str(body.get("message") or "")}
-        if not include_prerelease:
+        if not include_prerelease and not data["has_new_version"]:
             return result
 
-        current_version = str(result.get("version") or "")
-        try:
-            target_release = await self.get_astrbot_update_release(
-                current_version,
-                include_prerelease=True,
-            )
-        except Exception as exc:
-            logger.warning(f"获取 AstrBot 预发布版本列表失败，将仅检查正式版本：{exc}")
-            return result
+        target_release = await self.get_astrbot_update_release(
+            data["version"], include_prerelease=include_prerelease
+        )
         if target_release:
             return {
                 **result,
@@ -191,17 +219,21 @@ class DashboardClient:
                 "target_version": target_release["version"],
                 "target_release": target_release,
             }
+        if data["has_new_version"]:
+            raise ValueError("检测到更新，但未能确认目标发行版本，请稍后重查。")
         return result
 
     async def start_astrbot_update(
-        self, *, version: str = "latest", proxy: str = "", reboot: bool = False
+        self, *, version: str, proxy: str = "", reboot: bool = False
     ) -> str:
         """启动 AstrBot 框架更新并返回 Dashboard 进度任务 ID。"""
+        if not _release_tag(version):
+            raise ValueError("必须指定确切的 AstrBot 发行版本。")
         body = await self._request(
             "POST",
             self.core_update_url,
             json={
-                "version": version or "latest",
+                "version": version,
                 "proxy": proxy or None,
                 "reboot": reboot,
             },
@@ -222,15 +254,14 @@ class DashboardClient:
         body = await self._request("GET", self.core_update_releases_url)
         data = body.get("data")
         if not isinstance(data, list):
-            return []
+            raise RuntimeError("Dashboard 返回了无效的框架发行列表。")
         return [
             {
-                "version": version,
+                "version": release["tag_name"],
                 "notes": str(release.get("body") or "").strip(),
             }
             for release in data
-            if isinstance(release, dict)
-            and (version := str(release.get("tag_name") or "").strip())
+            if isinstance(release, dict) and _release_tag(release.get("tag_name"))
         ]
 
     async def get_astrbot_update_release(
@@ -242,9 +273,9 @@ class DashboardClient:
         """选择当前更新通道中高于当前版本的最高发布版本。"""
         selected: dict[str, str] | None = None
         for release in await self._get_astrbot_releases():
-            if not include_prerelease and _is_prerelease(release["version"]):
-                continue
-            if _compare_versions(release["version"], current_version) != 1:
+            if not is_framework_upgrade(
+                current_version, release["version"], include_prerelease
+            ):
                 continue
             if (
                 selected is None

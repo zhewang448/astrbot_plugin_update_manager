@@ -26,11 +26,7 @@ class ManagerPage:
         self.settings_revision = uuid4().hex
         self.repair_plan = None
         self.framework_plan = None
-        self.source_notes = {}
-        self.plan_id = ""
-        self.checked = {}
-        self.updates = {}
-        self.notes = ""
+        self._clear_plan()
         self.busy = asyncio.Lock()
         for method, path, handler in (
             ("GET", "overview", self.overview),
@@ -81,6 +77,34 @@ class ManagerPage:
             return error_response("无法读取或保存外观偏好。", status_code=500)
         return json_response({"mode": mode if mode in modes else "auto"})
 
+    def _clear_plan(self):
+        self.plan_id = ""
+        self.checked = {}
+        self.updates = {}
+        self.source_notes = {}
+        self.notes = ""
+
+    def _forget_plugin(self, name):
+        self.checked.pop(name, None)
+        self.updates.pop(name, None)
+
+    def _local_entries(self):
+        return {
+            entry["name"]: entry
+            for entry in self.manager._get_local_plugin_preview_entries()
+        }
+
+    def _current_check(self, entry):
+        check = self.checked.get(entry["name"], {})
+        for key in ("root_dir_name", "author"):
+            if entry.get(key) and check.get(key) and entry[key] != check[key]:
+                return {}
+        if str(check.get("version") or "").lstrip("vV") != entry["version"].lstrip(
+            "vV"
+        ):
+            return {}
+        return check
+
     def inventory(self):
         """Combine local inventory with the most recent successful check.
 
@@ -89,17 +113,9 @@ class ManagerPage:
         """
         manager = self.manager
         state = manager.maintenance_snapshot()
-        entries = {
-            entry["name"]: entry
-            for entry in manager._get_local_plugin_preview_entries()
-        }
         items = []
-        for name, entry in entries.items():
-            check = self.checked.get(name, {})
-            if str(check.get("version") or "").lstrip("vV") != entry["version"].lstrip(
-                "vV"
-            ):
-                check = {}
+        for name, entry in self._local_entries().items():
+            check = self._current_check(entry)
             repo = parse_github_repo_url(
                 check.get("repository_url") or entry.get("repository_url")
             )
@@ -122,6 +138,7 @@ class ManagerPage:
                     "ref": check.get("source_ref", ""),
                     "sha": str(check.get("commit_sha") or "")[:10],
                     "blocked": check.get("blocked") or "",
+                    "dependency_note": check.get("dependency_note") or "",
                     "available": bool(
                         check
                         and name in self.updates
@@ -168,10 +185,6 @@ class ManagerPage:
         async with self.busy:
             action = str(body.get("action", ""))
             name = str(body.get("name", ""))
-            entries = {
-                item["name"]: item
-                for item in manager._get_local_plugin_preview_entries()
-            }
             message = ""
             try:
                 if action == "framework_progress":
@@ -214,10 +227,7 @@ class ManagerPage:
                         manager.save_page_settings(body.get("changes"))
                         self.settings_revision = uuid4().hex
                         self.repair_plan = self.framework_plan = None
-                        self.plan_id = ""
-                        self.checked.clear()
-                        self.updates.clear()
-                        self.notes = ""
+                        self._clear_plan()
                     return json_response(
                         {
                             "settings": {
@@ -244,10 +254,7 @@ class ManagerPage:
                             if body.get("confirmed") is not True:
                                 raise ValueError("请确认立即执行。")
                             manager.run_schedule(name, body.get("will_install"))
-                            self.plan_id = ""
-                            self.checked.clear()
-                            self.updates.clear()
-                            self.notes = ""
+                            self._clear_plan()
                             self.framework_plan = None
                             message = "已启动一次任务。"
                 elif action == "repair":
@@ -266,15 +273,14 @@ class ManagerPage:
                                 "修复来源或版本已变化，请重新核对。", status_code=409
                             )
                         await manager._perform_plugin_change(candidate, "repair")
-                    self.checked.pop(candidate["name"], None)
-                    self.updates.pop(candidate["name"], None)
+                    self._forget_plugin(candidate["name"])
                     message = f"已修复并加载 {candidate['name']}。"
                 elif action == "framework_check":
                     self.framework_plan = None
                     async with manager._update_lock:
                         info = await manager.framework_check()
                     self.framework_plan = {**info, "id": uuid4().hex}
-                    message = "已检查框架版本。"
+                    message = info.get("blocked") or "已检查框架版本。"
                 elif action == "framework_update":
                     plan = self.framework_plan
                     if (
@@ -284,9 +290,13 @@ class ManagerPage:
                         or body.get("confirmed") is not True
                     ):
                         raise ValueError("请先检查框架更新并确认目标版本。")
+                    if plan.get("blocked"):
+                        raise ValueError(plan["blocked"])
                     self.framework_plan = None
                     async with manager._update_lock:
                         fresh = await manager.framework_check()
+                        if fresh.get("blocked"):
+                            raise ValueError(fresh["blocked"])
                         if any(
                             fresh[k] != plan[k]
                             for k in ("current", "target", "prerelease")
@@ -307,10 +317,7 @@ class ManagerPage:
                             body.get("selected")
                         )
                 elif action == "check":
-                    self.plan_id = ""
-                    self.checked.clear()
-                    self.updates.clear()
-                    self.notes = ""
+                    self._clear_plan()
                     async with manager._update_lock:
                         result = await manager.get_need_update_plugins_list()
                     self.plan_id = uuid4().hex
@@ -334,6 +341,7 @@ class ManagerPage:
                             "检查结果已失效，请重新检查并确认。", status_code=409
                         )
                     selected = body.get("selected")
+                    entries = self._local_entries()
                     if (
                         not isinstance(selected, list)
                         or not selected
@@ -345,26 +353,23 @@ class ManagerPage:
                         raise ValueError("请先检查更新并选择可更新的插件。")
                     if body.get("confirmed") is not True:
                         raise ValueError("需要确认更新。")
-                    self.plan_id = ""
+                    expected = {n: self.updates[n] for n in selected}
+                    self._clear_plan()
                     message, restart = await manager._check_and_perform_updates(
                         selected=set(selected),
-                        expected={n: self.updates[n] for n in selected},
+                        expected=expected,
                     )
                     if restart:
                         message = (
                             message.replace("即将重启 AstrBot...", "")
                             + "\n请在 Dashboard 手动重启 AstrBot。"
                         )
-                    self.checked.clear()
-                    self.updates.clear()
-                    self.notes = ""
                 elif (
                     action == "unlock"
                     and name in manager.maintenance_snapshot()["locks"]
                 ):
                     message = await manager.set_plugin_lock(name, "")
-                    self.checked.pop(name, None)
-                    self.updates.pop(name, None)
+                    self._forget_plugin(name)
                 elif action == "rollback":
                     backup = str(body.get("id", ""))
                     if (
@@ -377,16 +382,14 @@ class ManagerPage:
                     ):
                         raise ValueError("请确认有效的备份。")
                     message = await manager.rollback_plugin(name, backup)
-                    self.checked.pop(name, None)
-                    self.updates.pop(name, None)
-                elif name not in entries:
+                    self._forget_plugin(name)
+                elif (entry := self._local_entries().get(name)) is None:
                     raise ValueError("请刷新列表并重新选择插件。")
                 elif action == "lock":
                     message = await manager.set_plugin_lock(name)
                 elif action == "backup":
                     message = await manager.backup_plugin(name)
                 elif action == "changelog":
-                    entry = entries[name]
                     base = Path(
                         manager.context._star_manager.plugin_store_path
                     ).resolve(strict=True)
@@ -407,11 +410,7 @@ class ManagerPage:
                         if path
                         else ""
                     )
-                    check = self.checked.get(name, {})
-                    if str(check.get("version") or "").lstrip("vV") != entry[
-                        "version"
-                    ].lstrip("vV"):
-                        check = {}
+                    check = self._current_check(entry)
                     github = parse_github_repo_url(
                         check.get("repository_url") or entry.get("repository_url")
                     )

@@ -158,12 +158,13 @@ const verb = {
   unlock: "解除锁定",
 };
 function visible() {
+  const needle = query.toLowerCase();
   return data.items
     .filter(
       (i) =>
         (i.name + " " + i.label + " " + i.repository)
           .toLowerCase()
-          .includes(query.toLowerCase()) &&
+          .includes(needle) &&
         (filter === "all" ||
           (filter === "available" && i.available) ||
           (filter === "locked" && data.locks[i.name]) ||
@@ -175,8 +176,8 @@ function visible() {
         a.label.localeCompare(b.label, "zh"),
     );
 }
-function selectionState() {
-  const subset = visible().filter((i) => i.available);
+function selectionState(list = visible()) {
+  const subset = list.filter((i) => i.available);
   const all = $("#all");
   all.disabled = !subset.length;
   all.checked = !!subset.length && subset.every((i) => selection.has(i.name));
@@ -186,8 +187,7 @@ function selectionState() {
     : "更新选中";
   $("#apply").disabled = !selection.size;
 }
-function rows() {
-  const list = visible();
+function rows(list = visible()) {
   document
     .querySelectorAll("[data-state]")
     .forEach((b) =>
@@ -228,14 +228,14 @@ function rows() {
           <div class="label"><span aria-hidden="true" class="monogram" style="--hue:${hue}">${esc(Array.from(i.label)[0])}</span>
             <div><b>${esc(i.label)}</b><small>${esc(i.name)}</small></div></div>
           <div class="version"><code>${esc(i.version)}${i.online && i.online !== i.version ? icon("arrow") + "<strong>" + esc(i.online) + "</strong>" : ""}</code>
-            <small class="status">${esc(label)}</small></div>
+            <small class="status">${esc(label)}</small>${i.available && i.dependency_note ? `<small>${esc(i.dependency_note)}</small>` : ""}</div>
           <div class="source"><div>${icon("branch")}${esc(src[i.source] || i.source || "本机")}${i.ref ? "<code>" + esc(i.ref) + "</code>" : ""}</div>
             <small>${esc([i.repository, i.sha].filter(Boolean).join(" · "))}</small></div>
           <div class="actions">${controls.map(([act, text]) => `<button class="utility" title="${text}" aria-label="${text} · ${esc(i.label)}" data-act="${act}" data-name="${esc(i.name)}">${icon(act)}<span>${{ lock: "锁定", unlock: "解锁", backup: "备份", changelog: "日志" }[act]}</span></button>`).join("")}
            ${i.available ? button("update", i.name, icon("update") + "更新", "install") : ""}</div></div>`;
       })
       .join("") || empty("没有符合条件的插件");
-  selectionState();
+  selectionState(list);
 }
 function chosenBackups() {
   return [...document.querySelectorAll("[data-backup]:checked")].map(
@@ -349,7 +349,7 @@ function sourceRows() {
           .join(" · ");
         return `<div class="line origin"><div class="grow"><b>${esc(i.label)}</b><p>${esc(i.name)}</p></div>
  <div class="grow"><b>${esc(policy)}</b><p>${esc(i.repository || "未登记 GitHub 仓库")}</p></div>
- <div class="grow">${esc(detail || (i.source ? "已核对" : "待检查"))}<p class="bad">${esc(i.source_note || i.blocked)}</p></div>
+ <div class="grow">${esc(detail || (i.source ? "已核对" : "待检查"))}<p class="bad">${esc(i.source_note || i.blocked)}</p>${i.available && i.dependency_note ? `<small>${esc(i.dependency_note)}</small>` : ""}</div>
  ${button("edit_source", i.name, i.custom ? "编辑绑定" : "绑定仓库")}</div>`;
       })
       .join("") || empty("没有匹配的插件")
@@ -369,11 +369,13 @@ function frameworkPanel() {
     progress = frameworkProgress;
   const current = plan?.current || f.current || "待检查";
   const target = f.pending ? f.versions[1] : plan?.target;
+  const blocked = f.blocked || plan?.blocked;
   return `<section class="sheet ops framework"><div class="bar"><div><h2>AstrBot 框架</h2>
  <p>${f.enabled ? (f.prerelease ? "包含预发布版本" : "仅正式版本") : "框架更新已关闭"} · 从页面更新后需手动重启</p></div>
  <div class="actions">${configLink("framework_updates", "框架设置")}
  ${f.enabled && !f.pending ? button("framework_check", "", "检查框架更新", target ? "" : "primary") : ""}
- ${f.enabled && plan?.target && !f.pending ? button("framework_update", "", "更新至 " + esc(plan.target), "primary", plan.id) : ""}</div></div>
+ ${f.enabled && plan?.target && !f.pending && !blocked ? button("framework_update", "", "更新至 " + esc(plan.target), "primary", plan.id) : ""}</div></div>
+ ${f.enabled && blocked ? `<p role="status">${esc(blocked)}</p>` : ""}
  <div class="line"><div class="grow"><small>当前运行版本</small><h2>${esc(current)}</h2></div>
  <div class="grow"><small>目标版本</small><h2>${esc(target || (plan ? "已是最新" : "—"))}</h2></div></div>
  ${
@@ -435,7 +437,11 @@ function render(animate = true) {
   let content = "";
   if (view === "home") {
     const counts = { available: 0, blocked: 0, locked: 0, other: 0 };
-    for (const item of data.items)
+    const available = new Set();
+    let checked = 0;
+    for (const item of data.items) {
+      if (item.online) checked++;
+      if (item.available) available.add(item.name);
       counts[
         data.locks[item.name]
           ? "locked"
@@ -445,11 +451,10 @@ function render(animate = true) {
               ? "available"
               : "other"
       ]++;
+    }
     const count = counts.available;
     for (const key of selection)
-      if (!data.items.some((i) => i.name === key && i.available))
-        selection.delete(key);
-    const checked = data.items.filter((i) => i.online).length;
+      if (!available.has(key)) selection.delete(key);
     const caption = count
       ? count + " 个插件可更新"
       : checked === data.items.length && checked && !counts.blocked
@@ -610,12 +615,13 @@ document.addEventListener("input", (e) => {
     selectionState();
   }
   if (t.id === "all") {
-    visible()
+    const list = visible();
+    list
       .filter((i) => i.available)
       .forEach((i) =>
         t.checked ? selection.add(i.name) : selection.delete(i.name),
       );
-    rows();
+    rows(list);
   }
 });
 document.addEventListener("click", async (e) => {

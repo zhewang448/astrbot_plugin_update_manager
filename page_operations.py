@@ -9,7 +9,11 @@ from datetime import datetime
 
 from astrbot.api import sp
 
-from .dashboard_client import _compare_versions
+from .dashboard_client import (
+    framework_install_blocked,
+    get_astrbot_version,
+    is_framework_upgrade,
+)
 from .maintenance import in_window
 from .plugin_utils import parse_custom_source_bindings, normalize_name
 
@@ -56,21 +60,26 @@ class PageOperations:
             notes[row.get("name") or row.get("plugin")] = public_text(row["error"])
         return notes
 
-    def schedule_jobs(self, kind):
-        if not getattr(self, "scheduler", None):
-            return []
+    def _all_jobs(self):
+        return self.scheduler.get_jobs() if getattr(self, "scheduler", None) else []
+
+    def schedule_jobs(self, kind, jobs=None):
+        if jobs is None:
+            jobs = self._all_jobs()
         suffix = "_plugin_update" if kind == "plugins" else "_astrbot_update"
-        return [job for job in self.scheduler.get_jobs() if suffix in job.id]
+        return [job for job in jobs if suffix in job.id]
 
     def schedule_view(self):
         now = datetime.now().astimezone()
+        allowed = in_window(self.maintenance_window, now)
+        all_jobs = self._all_jobs()
         tasks = []
         for kind, section in (
             ("plugins", "plugin_updates"),
             ("framework", "framework_updates"),
         ):
             cfg = self._config_section(section) if hasattr(self, "config") else {}
-            jobs = self.schedule_jobs(kind)
+            jobs = self.schedule_jobs(kind, all_jobs)
             times = [j.next_run_time for j in jobs if j.next_run_time]
             tasks.append(
                 {
@@ -88,7 +97,8 @@ class PageOperations:
                     "automatic": cfg.get("auto_update", True),
                     "will_install": bool(
                         cfg.get("auto_update", True)
-                        and in_window(self.maintenance_window, now)
+                        and allowed
+                        and (kind != "framework" or not framework_install_blocked())
                     ),
                 }
             )
@@ -204,24 +214,26 @@ class PageOperations:
         )
         white = {normalize_name(n) for n in self.white_plugin_list}
         black = {normalize_name(n) for n in self.black_plugin_list}
+        first_error = {}
+        for error in errors:
+            first_error.setdefault(error["plugin"], error["error"])
         for item in items:
             name = item["name"]
+            normalized = normalize_name(name)
             binding = bindings.get(name)
             item["custom"] = name in claimed
             item["channel"] = binding.channel if binding else ""
             if binding:
                 item["repository"] = f"{binding.owner}/{binding.repo}"
                 item["ref"] = item["ref"] or binding.branch
-            item["source_note"] = next(
-                (err["error"] for err in errors if err["plugin"] == name),
-                item.get("source_note", ""),
-            )
-            if normalize_name(name) in black:
+            item["source_note"] = first_error.get(name, item.get("source_note", ""))
+            if normalized in black:
                 item["source_note"] = "黑名单已跳过"
-            elif white and normalize_name(name) not in white:
+            elif white and normalized not in white:
                 item["source_note"] = "不在白名单内"
 
     async def framework_check(self):
+        """Build the same pinned plan for commands, the scheduler and the page."""
         if not self.astrbot_update_enabled:
             raise ValueError("已关闭框架更新，请先在配置中启用。")
         await self._check_background_update()
@@ -233,11 +245,9 @@ class PageOperations:
         notes = ""
         if result.get("has_new_version"):
             release = result.get("target_release")
-            if not release:
-                release = await client.get_astrbot_update_release(
-                    current, include_prerelease=preview
-                )
-            if not release or _compare_versions(release.get("version"), current) != 1:
+            if not isinstance(release, dict) or not is_framework_upgrade(
+                current, release.get("version"), preview
+            ):
                 raise ValueError("检测到更新，但未能确认目标发行版本，请稍后重查。")
             target = release["version"]
             notes = str(release.get("notes") or "")[:12000]
@@ -246,9 +256,17 @@ class PageOperations:
             "target": target,
             "notes": notes,
             "prerelease": preview,
+            "blocked": framework_install_blocked(),
         }
 
     async def start_astrbot_update(self, dashboard, current, target):
+        blocked = framework_install_blocked()
+        if blocked:
+            raise ValueError(blocked)
+        if not self.astrbot_update_enabled or not is_framework_upgrade(
+            current, target, self.astrbot_include_prerelease
+        ):
+            raise ValueError("框架更新已关闭或目标版本无效，请重新检查。")
         progress_id = await dashboard.start_astrbot_update(
             version=target, proxy=self.proxy_address, reboot=False
         )
@@ -263,17 +281,14 @@ class PageOperations:
         return progress_id
 
     def framework_view(self, state):
-        try:
-            from astrbot.core.config.default import VERSION
-        except ImportError:
-            VERSION = ""
         last = next(
             (row for row in state["history"] if row["action"] == "framework"), None
         )
         return {
             "enabled": getattr(self, "astrbot_update_enabled", True),
             "prerelease": getattr(self, "astrbot_include_prerelease", False),
-            "current": str(VERSION),
+            "current": get_astrbot_version(),
+            "blocked": framework_install_blocked(),
             "pending": bool(state.get("progress_id")),
             "versions": state.get("progress_versions", []),
             "last": last,

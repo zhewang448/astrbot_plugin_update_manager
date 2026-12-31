@@ -228,7 +228,7 @@ function rows(list = visible()) {
           <div class="label"><span aria-hidden="true" class="monogram" style="--hue:${hue}">${esc(Array.from(i.label)[0])}</span>
             <div><b>${esc(i.label)}</b><small>${esc(i.name)}</small></div></div>
           <div class="version"><code>${esc(i.version)}${i.online && i.online !== i.version ? icon("arrow") + "<strong>" + esc(i.online) + "</strong>" : ""}</code>
-            <small class="status">${esc(label)}</small>${i.available && i.dependency_note ? `<small>${esc(i.dependency_note)}</small>` : ""}</div>
+            <small class="status">${esc(label)}</small></div>
           <div class="source"><div>${icon("branch")}${esc(src[i.source] || i.source || "本机")}${i.ref ? "<code>" + esc(i.ref) + "</code>" : ""}</div>
             <small>${esc([i.repository, i.sha].filter(Boolean).join(" · "))}</small></div>
           <div class="actions">${controls.map(([act, text]) => `<button class="utility" title="${text}" aria-label="${text} · ${esc(i.label)}" data-act="${act}" data-name="${esc(i.name)}">${icon(act)}<span>${{ lock: "锁定", unlock: "解锁", backup: "备份", changelog: "日志" }[act]}</span></button>`).join("")}
@@ -349,7 +349,7 @@ function sourceRows() {
           .join(" · ");
         return `<div class="line origin"><div class="grow"><b>${esc(i.label)}</b><p>${esc(i.name)}</p></div>
  <div class="grow"><b>${esc(policy)}</b><p>${esc(i.repository || "未登记 GitHub 仓库")}</p></div>
- <div class="grow">${esc(detail || (i.source ? "已核对" : "待检查"))}<p class="bad">${esc(i.source_note || i.blocked)}</p>${i.available && i.dependency_note ? `<small>${esc(i.dependency_note)}</small>` : ""}</div>
+ <div class="grow">${esc(detail || (i.source ? "已核对" : "待检查"))}<p class="bad">${esc(i.source_note || i.blocked)}</p></div>
  ${button("edit_source", i.name, i.custom ? "编辑绑定" : "绑定仓库")}</div>`;
       })
       .join("") || empty("没有匹配的插件")

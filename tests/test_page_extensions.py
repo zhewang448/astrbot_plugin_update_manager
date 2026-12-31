@@ -307,27 +307,25 @@ async def test_failed_recheck_invalidates_previous_plan(setup_page):
     m._check_and_perform_updates.assert_not_awaited()
 
 
-async def test_dependency_preview_shared_by_page_and_command_and_rechecked(setup_page):
+async def test_dependency_decision_and_failure_come_from_native_install(setup_page):
     controller, call = setup_page
     m = controller.manager
+    m._fetch_online_plugins.return_value["demo"]["dependencies"] = {"team/lib": ">=1"}
     code, reply = await call("check")
     state = reply["state"]
     item = state["items"][0]
-    assert (
-        code == 200 and item["available"] and "待安装前确认" in item["dependency_note"]
-    )
-    assert "依赖待安装前确认" in reply["message"]
-    m._fetch_online_plugins.return_value["demo"]["dependencies"] = {"team/lib": ">=1"}
+    assert code == 200 and item["available"] and not item["blocked"]
+    assert "dependency_note" not in item and "team/lib" not in reply["message"]
+    native = m.context._star_manager.install_plugin_from_file
+    native.side_effect = RuntimeError("AstrBot: team/lib is not loaded")
     _, result = await call(
         "update", selected=["demo"], plan_id=state["plan_id"], confirmed=True
     )
-    assert "计划或来源已变化" in result["message"]
-    _, result = await call("check")
-    item = result["state"]["items"][0]
-    assert not item["available"] and "team/lib" in item["blocked"]
-    assert "team/lib" in result["message"]
-    m._download_archive.assert_not_awaited()
-    assert not m._maintenance.read()["backups"]
+    native.assert_awaited_once()
+    assert "AstrBot: team/lib is not loaded" in result["message"]
+    assert "仍为原版本" in result["message"]
+    assert len(m._maintenance.read()["backups"]) == 1
+    assert not m._maintenance.read()["history"][0]["ok"]
 
 
 async def test_market_registry_change_invalidates_plan_even_if_same_zip(setup_page):

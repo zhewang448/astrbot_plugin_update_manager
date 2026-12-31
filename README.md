@@ -1,8 +1,8 @@
-# AstrBot 插件更新管理器 v3.2.0
+# AstrBot 插件更新管理器 v3.2.1
 
 用于批量检查并更新已安装的 AstrBot 插件与 AstrBot 框架，支持手动更新、灵活定时检查、管理员通知和更新后自动重启。
 
-[下载 v3.2.0 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.0/astrbot_plugin_update_manager-v3.2.0.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.0/astrbot_plugin_update_manager-v3.2.0.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.2.0)
+[下载 v3.2.1 安装包](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.1/astrbot_plugin_update_manager-v3.2.1.zip) · [SHA-256 校验文件](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/download/v3.2.1/astrbot_plugin_update_manager-v3.2.1.zip.sha256) · [版本说明](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/tag/v3.2.1)
 
 ## 访问统计
 
@@ -39,7 +39,7 @@
 
 可从 AstrBot 插件市场安装，也可从 [GitHub Releases](https://github.com/zhewang448/astrbot_plugin_update_manager/releases/latest) 下载正式安装包并在 WebUI 导入。手动部署时，请将 ZIP 内完整的插件目录解压到 AstrBot 的 `data/plugins/` 下。正式版本来自 `main`，`test` 分支保留测试。
 
-依赖 `APScheduler>=3.10,<4`、`PyYAML>=6.0` 和 `packaging>=21`，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。手动升级时请包含新增的 `dependency_checks.py`，不要把测试目录复制到已安装插件中。
+依赖 `APScheduler>=3.10,<4`、`PyYAML>=6.0` 和 `packaging>=21`，安装时由 AstrBot 根据 `requirements.txt` 处理。插件使用 AstrBot 原生的 ZIP 和仓库安装接口。加载失败项的原位修复需要 AstrBot 4.30.2 或更高版本。手动升级时请使用完整发行包，不要把测试目录复制到已安装插件中。
 
 ## 从 2.x 升级
 
@@ -60,11 +60,11 @@
 
 **浅色更新计划**
 
-![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.0/.github/screenshots/maintenance-1440-home-light.png)
+![浅色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.1/.github/screenshots/maintenance-1440-home-light.png)
 
 **深色更新计划**
 
-![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.0/.github/screenshots/maintenance-1440-home-dark.png)
+![深色更新计划](https://raw.githubusercontent.com/zhewang448/astrbot_plugin_update_manager/v3.2.1/.github/screenshots/maintenance-1440-home-dark.png)
 
 </details>
 
@@ -84,7 +84,7 @@
 
 ### 选择并确认更新
 
-1. 点击「检查更新」，按名称、插件 ID、仓库或状态筛选。「已阻止」会列出已知的版本、身份或插件依赖冲突；「依赖待安装前确认」表示市场没有提供完整依赖清单，不代表没有依赖。可在「日志」中对比本地与目标 GitHub 仓库的变更记录。
+1. 点击「检查更新」，按名称、插件 ID、仓库或状态筛选。「已阻止」会列出版本锁、插件身份或运行环境不兼容等原因。插件间依赖由 AstrBot 在安装时检查。可在「日志」中对比本地与目标 GitHub 仓库的变更记录。
 2. 「全选」和取消全选只作用于当前筛选结果中的可更新项。**筛选隐藏的已选插件仍计入更新总数**，提交前请核对确认框中的完整名单、当前版本和目标版本。执行前会再次检查已选条目的安装目录、版本、来源、提交及下载地址；计划变化时停止安装。
 3. 选中更新会重载目标插件。**管理页不会自动重启 AstrBot**，即使开启了 `restart_mode` 也需按提示手动重启。
 4. 可在页面备份、恢复或锁定插件，查看历史记录。失败项的「重新检查」会刷新并定位该插件，仍需确认才会安装。
@@ -320,9 +320,7 @@ AstrBot 启动后按“插件更新”配置组中的时间表检查插件更新
 
 检查会根据市场或远端元数据中的 `astrbot_version`、`requires_python`、`python_version` 核对当前环境。版本范围请使用如 `>=4.29,<5` 的写法。
 
-更新计划还会依据 [AstrBot 插件依赖](https://docs.astrbot.app/dev/star/plugin-new.html) `dependencies` 检查当前启用和初始化的插件。例如目标要求 `team/lib: ">=2,<3"`，本机只加载了 1.x，就会阻止该项。依赖缺失、禁用、重复启用、循环及升级后不再满足其他运行中插件要求的情况也会提示。请先处理冲突，再重新检查；不会自动安装依赖插件或调整批量更新顺序。
-
-每轮使用同一份已加载插件快照。市场未提供依赖时仍核对本机已知的反向约束，不会为了预览逐个下载 ZIP。旧框架可能缺少依赖信息，最终以 AstrBot 安装检查为准。此检查不解析 `requirements.txt`，也不能预测运行时错误。
+更新计划不再预判插件间的依赖关系。市场缺少依赖信息时不会发出提醒；显示「可更新」表示找到了符合当前计划的版本，并不保证安装成功。安装时由 AstrBot 根据实际安装包和当时已加载的插件核对依赖，失败原因会显示在更新结果和历史记录中。管理器不会自动安装依赖插件或调整批量更新顺序。
 
 ### GitHub API 说明
 
@@ -344,10 +342,12 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 
 需要查询默认市场时，先访问 `cloud.astrbot.app`，失败后尝试 `api.soulter.top`。两者都不可用时报告市场请求失败，不使用过期的静态清单。已登记其他市场的插件只查询对应市场。
 
-1. 自定义源优先。绑定错误或请求失败时不会转查市场。
-2. 市场安装只查原市场。[Schema v1](https://docs.astrbot.app/dev/plugin-market/2026-11-25.html) 按 `author/name` 确认身份，兼容以插件名作根键的记录，不采用条目中额外填写的客户端 ID。已登记的身份或仓库冲突时停止，即便同仓同名也不跨作者替换。
+1. 自定义源优先。绑定错误或请求失败时不会转查市场。已卸载或被名单排除的插件不会仅因保留了绑定就被报为检查失败。
+2. 市场安装只查原市场。[Schema v1](https://docs.astrbot.app/dev/plugin-market/2026-11-25.html) 按 `author/name` 确认身份。旧市场 ID 如果记录的是 GitHub 的 `账号/仓库`，会先与原仓库核对，再按本地作者和插件名查找。作者和插件名一致时，允许同一 GitHub 账号下的仓库改名；不会仅凭同名切换作者或仓库账号。
 3. 明确记录为仓库、Git 或 URL 安装的插件只查可核对的 GitHub 原仓库及分支；上传安装、未知方式或无法识别的仓库请先绑定。也可通过 AstrBot 将插件显式绑定到市场源。
-4. 没有安装记录、仅有宿主推测信息，或旧式仓库记录仅保留一次性下载地址（无来源格式版本和安装时间）时，仍按插件元数据匹配默认市场。旧索引可按原 ID、仓库、作者、唯一名称等兼容匹配。找不到市场记录时可查元数据声明的 GitHub 仓库，不追踪上次重装使用的临时分支。此兼容处理不会改写安装记录。
+4. 没有安装记录、仅有宿主推测信息、旧式 `github` 安装且插件声明了仓库，或旧式仓库记录仅保留一次性下载地址（无来源格式版本和安装时间）时，按插件元数据匹配默认市场。旧索引可按原 ID、仓库、作者、唯一名称等兼容匹配。找不到市场记录时可查元数据声明的 GitHub 仓库，不追踪上次重装使用的临时分支。此兼容处理不会改写安装记录。
+
+未匹配到市场且没有可检查仓库的插件只在检查结果中列出，不再重复出现在安装汇报里。实际安装失败、来源冲突仍会列出。
 
 仓库地址匹配支持大小写差异、`.git`、末尾斜杠、GitHub `tree/分支` 地址及常见 GitHub 代理 URL。GitHub 账号 `Zhalslar` 改名为 `Zhalstar` 后，旧仓库链接和旧市场 ID 仍可识别。
 
@@ -363,7 +363,7 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 | 提示计划失效，或本地升级后目标版本消失 | 其他标签页重新检查、保存配置或重载插件会使旧计划失效。本地版本变化后，列表和日志也不再沿用旧目标。请重新检查，核对来源后再选择。 |
 | 显示「部分来源本次未检查」或「无法读取 Dashboard 完整列表」 | 前者请核对对应市场或仓库的可达性；后者表示仅取得已加载插件，不能据此排除加载失败项。两者都不等于全部插件已是最新。 |
 | 提示原市场条目不一致或自定义源失败 | 在「更新源」核对市场 ID、仓库、分支和通道。对比本地和目标版本的 `author/name`。若原作者确实更换身份，先保留备份并人工核实迁移方式，不要仅凭同名改选仓库。 |
-| 提示「依赖待安装前确认」或「反向依赖」 | 前者表示信息不足；后者表示当前其他插件依赖此插件的特定版本。先核对其兼容范围，处理后重新检查。 |
+| AstrBot 安装时报插件依赖错误 | 查看更新历史中的插件 ID 和版本范围。若缺少前置插件，先安装或启用它；若其他插件仍要求旧版本，先核对它们的兼容版本，再使用「重试更新」。 |
 | 框架有更新但无法确认目标 | 检查发布列表是否可用、是否有符合通道的有效标签。不要通过开启预发布选项来绕过正式版缺失。 |
 
 ## 更新日志
@@ -392,14 +392,14 @@ Token 仅用于 GitHub API 请求认证，不会显示在运行日志中。请�
 
 ```sh
 python -m pytest -q tests/test_update_sources.py tests/test_v282_regression.py tests/test_github_owner_rename.py
-python -m pytest -q tests/test_dependency_checks.py tests/test_dashboard_client.py
+python -m pytest -q tests/test_dashboard_client.py
 python -m pytest -q tests/test_maintenance.py tests/test_page_extensions.py tests/test_operations.py
 python -m pytest -q tests
 ruff check --target-version py310 --select E4,E7,E9,F . .github/package.py
 python tests/check_dashboard.py ./dist/screens
 ```
 
-测试使用临时插件目录、模拟网络和模拟安装器。页面脚本使用本地模拟的 Dashboard 接口，检查 1440 和 390 像素宽度下的布局、筛选、勾选、依赖提示和托管模式的按钮状态；不能据此判断运行实例已加载新代码。
+测试使用临时插件目录、模拟网络和模拟安装器。页面脚本使用本地模拟的 Dashboard 接口，检查 1440 和 390 像素宽度下的布局、筛选、勾选和托管模式的按钮状态；不能据此判断运行实例已加载新代码。
 
 若本机另有 AstrBot 4.30.5 源码及其已装好依赖的 Python 环境，可从插件开发目录单独运行以下 PowerShell 命令。将路径替换为含 `astrbot/` 的框架根目录：
 
@@ -408,7 +408,7 @@ $root = 'D:\AstrBot'
 & "$root\venv\Scripts\python.exe" -I -B -X utf8 tests/check_astrbot.py "$root"
 ```
 
-脚本从开发树复制运行文件到临时目录，设置独立的 `ASTRBOT_ROOT` 和 `data` 包，用真实插件管理器验证加载、接口注册、来源计划、依赖提示、框架选版和卸载。库存、发行列表、市场、持久化服务与消息接收器使用模拟数据，禁用自动安装、出站网络和子进程，不连接正在运行的 Dashboard。
+脚本从开发树复制运行文件到临时目录，设置独立的 `ASTRBOT_ROOT` 和 `data` 包，用真实插件管理器验证加载、接口注册、来源计划、框架选版和卸载。另用缺少依赖的临时 ZIP 验证 AstrBot 原生安装会拒绝替换，原版本仍保持加载。库存、发行列表、市场、持久化服务与消息接收器使用模拟数据，禁用自动安装、出站网络和子进程，不连接正在运行的 Dashboard。
 
 `python .github/package.py dist` 从当前 Git 提交构建插件安装包并生成 SHA-256 校验文件，未提交的修改不会打包。安装包不含测试和 GitHub 工作流。
 

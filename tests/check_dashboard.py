@@ -10,13 +10,12 @@ BRIDGE = r"""
 const state={plan_id:'current',items:[
 ['明日方舟角色语音','mrfz','3.8.3','4.0.0','release'],
 ['罗德岛行动终端','ark_calendar','1.4.1','2.0.0','repository'],
-['插件更新管理器','update_manager','3.2.0','3.2.0','market'],
+['插件更新管理器','update_manager','3.2.1','3.2.1','market'],
 ['定时提醒','reminder','1.9.1','2.0.0','repository','需要更高版本的 AstrBot'],
 ['图片工具箱','toolbox','1.7.1','1.7.1','market'],
 ['音乐点播','music','2.1.0','2.1.0','custom']
 ].map(([label,key,version,online,source,blocked])=>({name:"astrbot_plugin_"+key,repository:"astrbot/astrbot_plugin_"+key,ref:source==="release"?"v"+online:"main",sha:"f29c451",label,version,online,source,blocked,available:!blocked&&online!==version})),
 last_check:"2026-12-12T12:22:05",maintenance_window:"02:00 – 04:00",locks:{astrbot_plugin_toolbox:"1.7.1"},history:[{name:"语音",action:"update",time:"2026-12-12T12:23:11",ok:false,message:"同步失败"}],backups:[{name:"astrbot_plugin_mrfz",version:"3.8.3",id:"abc",size:98025}]};
-state.items[0].dependency_note="依赖待安装前确认";
 state.framework={enabled:true,current:"v4.30.5",blocked:"CLI 仅检查，不可在应用内安装"};
 state.framework_plan={id:"framework-plan",target:"v4.31.0",notes:"离线版本说明"};
 window.AstrBotPluginPage={ready:async()=>{},apiGet:async()=>state,apiPost:async(path,body)=>{window.body=body;return {state,message:"已完成",local:"示例",remote:"示例"}}};
@@ -74,9 +73,9 @@ with sync_playwright() as playwright:
                 )
 
             click("#query").wait_for()
-            assert "依赖待安装前确认" in click("#rows").inner_text()
+            assert "依赖待安装前确认" not in click("#rows").inner_text()
             click("[data-view=sources]").click()
-            assert "依赖待安装前确认" in click("#source-rows").inner_text()
+            assert "依赖待安装前确认" not in click("#source-rows").inner_text()
             click("[data-view=framework]").click()
             assert "CLI 仅检查" in click(".framework").inner_text()
             assert "v4.31.0" in click(".framework").inner_text()

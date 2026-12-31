@@ -157,8 +157,8 @@ def child(host: Path):
     assert astrbot.__version__ == get_astrbot_version() == "4.30.5"
     print("isolation", get_astrbot_version(), str(root))
     from astrbot.core import astrbot_config, sp
-    from astrbot.core.star.star import StarMetadata
-    from packaging.specifiers import SpecifierSet
+    from zipfile import ZipFile
+    import yaml
 
     name = NAME
     pkg = root / "data/plugins" / name
@@ -244,8 +244,9 @@ def child(host: Path):
             repo=star.repo,
             install_source=dict(install_method="market", market_plugin_id=plugin_id),
         )
+        next_version = f"v{int(star.version.lstrip('vV').split('.')[0]) + 1}.0.0"
         entry = dict(
-            name=star.name, author=star.author, version="v3.2.0", repo=star.repo
+            name=star.name, author=star.author, version=next_version, repo=star.repo
         )
         data = {"$meta": {"schema_version": 1}, plugin_id: entry}
         client = object.__new__(star.module.DashboardClient)
@@ -302,7 +303,22 @@ def child(host: Path):
             assert "市场" in await plan()
             state = await page_action("check")
             item = state["items"][0]
-            assert item["available"] and item["dependency_note"]
+            assert item["available"] and "dependency_note" not in item
+            local["install_source"] = {
+                "install_method": "github",
+                "repo": star.repo + "/tree/test",
+            }
+            assert "市场" in await plan()
+            local["install_source"] = {
+                "install_method": "market",
+                "market_plugin_id": star.repo.removeprefix("https://github.com/"),
+                "repo": star.repo,
+            }
+            assert "市场" in await plan()
+            entry["repo"] = star.repo + "_renamed"
+            assert "市场" in await plan()
+            entry["repo"] = star.repo
+            m._fetch_custom_source.assert_not_awaited()
             m.custom_plugin_sources = [{"plugin": name, "repo": star.repo}]
             assert "自定义源" in await plan()
             m.custom_plugin_sources = []
@@ -318,22 +334,32 @@ def child(host: Path):
             }
             entry["version"] = star.version
             assert "没有发现" in await plan()
-            entry.update(version="v3.2.0", dependencies={"team/lib": ">=1"})
-            assert "team/lib" in await plan()
+            entry.update(version=next_version, dependencies={"team/lib": ">=1"})
+            assert "市场" in await plan()
             item = (await page_action("check"))["items"][0]
-            assert not item["available"] and "team/lib" in item["blocked"]
-            try:
-                manager._check_plugin_dependencies(
-                    StarMetadata(
-                        name=name,
-                        author=star.author,
-                        dependencies={"team/lib": SpecifierSet(">=1")},
-                    )
+            assert item["available"] and not item["blocked"]
+            # Exercise the real Core ZIP path in the disposable tree. The missing
+            # provider must be rejected before the old source is replaced.
+            archive = root / "missing-provider.zip"
+            manifest = pkg / "metadata.yaml"
+            original = manifest.read_bytes()
+            proposed = yaml.safe_load(original)
+            proposed.update(version=next_version, dependencies=entry["dependencies"])
+            with ZipFile(archive, "w") as bundle:
+                bundle.writestr(f"{name}/metadata.yaml", yaml.safe_dump(proposed))
+                bundle.writestr(
+                    f"{name}/main.py", "raise AssertionError('unexpected load')"
                 )
-            except PluginDependencyError:
-                pass
+            try:
+                await manager.install_plugin_from_file(str(archive))
+            except PluginDependencyError as exc:
+                assert "team/lib" in str(exc), str(exc)
             else:
-                raise AssertionError("host must agree")
+                raise AssertionError("Core must reject the missing provider")
+            assert (
+                manifest.read_bytes() == original
+                and ctx.get_registered_star(name) is star
+            )
             local.update(author="", version="", repo="", failed=True)
             m._fetch_online_plugins.return_value = {
                 "fork/" + name: {**entry, "author": "fork", "dependencies": {}}
@@ -346,7 +372,7 @@ def child(host: Path):
                 assert (await m.framework_check())["blocked"]
             assert client._request.await_count == 4
             print(
-                "PASS: plan market/custom/repository/empty; page overview + dependency unknown/blocked vs host; wrong author broken; pinned stable + CLI"
+                "PASS: plan market/custom/repository/empty; page preview + native ZIP dependency rejection; wrong author broken; pinned stable + CLI"
             )
         m._perform_plugin_change.assert_not_awaited()
         m.send_message_to_admin.assert_not_awaited()

@@ -467,6 +467,28 @@ async def test_market_compatibility_blocks_plan(manager):
 
 
 @pytest.mark.asyncio
+async def test_preflight_notes_are_not_reported_as_update_failures(manager):
+    manager._fetch_online_plugins.return_value = {
+        "demo": {
+            "name": "demo",
+            "version": "v2.0",
+            "repo": REPO,
+            "download_url": REPO + "/archive/test.zip",
+        }
+    }
+    inventory = await manager._get_dashboard_client()
+    inventory.get_installed_plugins.return_value.append({"name": "unlisted"})
+    preview = manager._format_plugin_check_result(
+        await manager.get_need_update_plugins_list()
+    )
+    assert "依赖待安装前确认" not in preview and "unlisted" in preview
+    manager._download_archive = AsyncMock(side_effect=download)
+    report, _ = await manager._check_and_perform_updates()
+    assert "成功更新 1 个插件" in report
+    assert "依赖待安装前确认" not in report and "unlisted" not in report
+
+
+@pytest.mark.asyncio
 async def test_update_selection_and_failure_recovery(manager):
     manager._fetch_online_plugins.return_value = {
         "demo": {

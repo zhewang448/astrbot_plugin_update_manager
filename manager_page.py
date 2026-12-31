@@ -138,7 +138,6 @@ class ManagerPage:
                     "ref": check.get("source_ref", ""),
                     "sha": str(check.get("commit_sha") or "")[:10],
                     "blocked": check.get("blocked") or "",
-                    "dependency_note": check.get("dependency_note") or "",
                     "available": bool(
                         check
                         and name in self.updates

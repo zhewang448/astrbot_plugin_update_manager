@@ -24,7 +24,6 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.utils.version_comparator import VersionComparator
 
 from .dashboard_client import DashboardClient
-from .dependency_checks import PluginDependencyIndex
 from .maintenance import (
     MaintenanceActions,
     MaintenanceStore,
@@ -91,7 +90,6 @@ class UpdateCheckResult:
     checked: list[dict[str, Any]] = field(default_factory=list)
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     not_found: list[dict[str, Any]] = field(default_factory=list)
-    invalid_versions: list[dict[str, Any]] = field(default_factory=list)
     custom_source_errors: list[dict[str, Any]] = field(default_factory=list)
     source_errors: list[dict[str, str]] = field(default_factory=list)
     unavailable_repositories: list[str] = field(default_factory=list)
@@ -115,8 +113,10 @@ class _SourceLookup:
     def from_installation(cls, plugin: dict, *, repair: bool) -> _SourceLookup:
         source = plugin["install_source"]
         method = str(source.get("install_method") or "").strip().lower()
-        # Pre-schema one-off downloads historically did not bind the test
-        # branch. Do not mistake a modern registry record for that old shape.
+        # Older GitHub installs can record a one-off /tree/test URL. Only
+        # repairs should reuse that checkout instead of the declared source.
+        if method == "github" and not repair and plugin["repo"]:
+            return cls(plugin, registry_url="")
         legacy_download = (
             not repair
             and method == "repository"
@@ -145,7 +145,7 @@ class _SourceLookup:
     PLUGIN_NAME,
     "bushikq",
     "检查、备份、更新与回滚 AstrBot 插件，支持定时维护和框架更新",
-    "3.2.0",
+    "3.2.1",
 )
 class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star):
     _maintenance: MaintenanceStore | None = None
@@ -963,7 +963,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                     logger.info(message)
                     return message, False
 
-                notes = self._format_check_notes(check_result)
                 succeeded_plugins: list[str] = []
                 succeeded_update_info: list[dict[str, Any]] = []
                 failed_plugins: list[str] = []
@@ -1015,6 +1014,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                         f"有 {len(failed_plugins)} 个插件更新失败：{failed_plugins}\n"
                         + "\n".join(error_messages)
                     )
+                notes = self._format_check_notes(check_result, after_update=True)
                 if notes:
                     lines.append(notes)
 
@@ -1065,7 +1065,9 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         return truncate_text("\n\n".join(lines), MAX_STATUS_MESSAGE_CHARS)
 
     @staticmethod
-    def _format_check_notes(result: UpdateCheckResult) -> str:
+    def _format_check_notes(
+        result: UpdateCheckResult, *, after_update: bool = False
+    ) -> str:
         lines: list[str] = []
         blocked = [
             f"{item['name']}（{item['blocked']}）"
@@ -1074,9 +1076,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         ]
         if blocked:
             lines.append("已跳过：" + "、".join(blocked))
-        pending = [row["name"] for row in result.updates if row.get("dependency_note")]
-        if pending:
-            lines.append("依赖待安装前确认：" + "、".join(pending))
         if result.failed_plugins:
             lines.append(
                 "加载失败："
@@ -1091,7 +1090,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                 for item in result.ambiguous
             )
             lines.append(f"同名匹配存在歧义，已跳过：{details}。可绑定自定义更新源。")
-        if result.not_found:
+        if result.not_found and not after_update:
             lines.append(
                 "市场无匹配且无可检查的 GitHub 来源："
                 + ", ".join(item["name"] for item in result.not_found)
@@ -1101,12 +1100,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                 "GitHub 原仓库或分支不可访问（404，可能需要权限）："
                 + ", ".join(sorted(result.unavailable_repositories))
             )
-        if result.invalid_versions:
-            details = "; ".join(
-                f"{item['name']} ({item['version']} -> {item['online_version']})"
-                for item in result.invalid_versions
-            )
-            lines.append(f"版本号无法比较，已跳过：{details}")
         if result.custom_source_errors:
             details = "; ".join(
                 f"{item.get('plugin') or '未命名绑定'} -> {item['error']}"
@@ -1362,7 +1355,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         metadata: dict[str, Any],
         pins: dict,
         targeted: bool,
-        dependencies: PluginDependencyIndex,
         **source_fields: Any,
     ) -> None:
         """Apply the same lock, compatibility and comparison rules to all sources."""
@@ -1384,18 +1376,17 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         blocked = (
             f"版本锁定 {pins[name]}" if name in pins else compatibility_error(metadata)
         )
-        note = ""
-        if not blocked:
-            if metadata.get("author") and (not identity or identity != remote_identity):
-                blocked = "目标插件身份与本地 author/name 不一致"
-            else:
-                blocked, note = dependencies.check(plugin, metadata)
+        if (
+            not blocked
+            and metadata.get("author")
+            and (not identity or identity != remote_identity)
+        ):
+            blocked = "目标插件身份与本地 author/name 不一致"
         item = {
             **plugin,
             "author": author,
             "online_version": online_version,
             "blocked": blocked,
-            "dependency_note": note,
             **source_fields,
         }
         result.checked.append(item)
@@ -1407,9 +1398,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
 
         local_version = clean_version(plugin["version"])
         remote_version = clean_version(online_version)
-        if not is_valid_version(local_version) or not is_valid_version(remote_version):
-            item["blocked"] = "版本号无效，无法比较"
-        else:
+        if is_valid_version(local_version) and is_valid_version(remote_version):
             try:
                 if (
                     VersionComparator.compare_version(local_version, remote_version)
@@ -1421,13 +1410,8 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                 logger.warning(
                     "Version comparison failed for %s: %s", name, type(exc).__name__
                 )
-                item["blocked"] = "版本号无法比较"
-        result.invalid_versions.append(
-            {
-                "name": name,
-                "version": plugin["version"],
-                "online_version": online_version,
-            }
+        item["blocked"] = (
+            f"版本号无法比较：{plugin['version'] or '?'} → {online_version or '?'}"
         )
 
     async def _fetch_market_indexes(
@@ -1474,14 +1458,13 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         index: MarketIndex | None,
         pins: dict,
         targeted: bool,
-        dependencies: PluginDependencyIndex,
     ) -> CustomSourceBinding | None:
         """Record a market result; only return a binding for eligible GitHub fallback."""
         plugin, source = lookup.plugin, lookup.source
         name = plugin["name"]
         if lookup.registry_url is None:
             method = str(source.get("install_method") or "").strip().lower()
-            if method in {"repository", "url", "git"}:
+            if method in {"repository", "url", "git", "github"}:
                 repo = parse_github_repo_ref(source.get("repo") or plugin["repo"])
                 if repo:
                     return CustomSourceBinding(name, *repo)
@@ -1526,7 +1509,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                     entry,
                     pins,
                     targeted,
-                    dependencies,
                     download_url=migrate_github_owner_url(entry.get("download_url")),
                     source_type="market",
                     repository_url=migrate_github_owner_url(entry.get("repo")),
@@ -1564,7 +1546,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         result: UpdateCheckResult,
         pins: dict,
         targeted: bool,
-        dependencies: PluginDependencyIndex,
     ) -> None:
         """Share network work only; validate identity and classify errors per install."""
         limit = asyncio.Semaphore(SOURCE_CONCURRENCY)
@@ -1601,7 +1582,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                     remote,
                     pins,
                     targeted,
-                    dependencies,
                     download_url=remote["download_url"],
                     source_type="custom" if custom else "repository",
                     repository_url=remote["repo_url"],
@@ -1652,7 +1632,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         result: UpdateCheckResult,
         repair_target: str,
         reinstall_target: str,
-        stars: tuple,
     ) -> list[dict[str, Any]]:
         """Prefer the Dashboard inventory, which also includes failed installations."""
         targeted = bool(repair_target or reinstall_target)
@@ -1685,7 +1664,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                     )
                     or sources.get(getattr(plugin, "name", None)),
                 }
-                for plugin in stars
+                for plugin in self.context.get_all_stars()
             ]
         local_plugins: list[dict[str, Any]] = []
         for plugin in installed:
@@ -1734,10 +1713,8 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
             self.custom_plugin_sources
         )
         result = UpdateCheckResult(status="ok")
-        get_stars = getattr(getattr(self, "context", None), "get_all_stars", None)
-        stars = tuple(get_stars()) if get_stars else ()
         local_plugins = await self._local_plugins_for_check(
-            result, repair_target, reinstall_target, stars
+            result, repair_target, reinstall_target
         )
         if reinstall_target and len(local_plugins) != 1:
             result.source_errors.append(
@@ -1760,17 +1737,14 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                 )
                 result.source_errors.append({"name": repair_target, "error": error})
                 return result
-            claimed = {local_plugins[0]["name"]}
+        if targeted:
             result.custom_source_errors = [
-                error for error in config_errors if error.get("plugin") in claimed
+                error
+                for error in config_errors
+                if error.get("plugin") == local_plugins[0]["name"]
             ]
         else:
-            result.custom_source_errors = list(config_errors)
-            checked_names = {plugin["name"] for plugin in local_plugins}
-            for name in sorted(claimed_plugins - checked_names):
-                result.custom_source_errors.append(
-                    {"plugin": name, "error": "未找到可检查的安装，已跳过"}
-                )
+            result.custom_source_errors = config_errors
 
         lookups = []
         for plugin in local_plugins:
@@ -1789,7 +1763,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         registry_count = 0
         if lookups:
             registry_count = await self._check_sources(
-                lookups, result, pins, targeted, no_proxy, PluginDependencyIndex(stars)
+                lookups, result, pins, targeted, no_proxy
             )
 
         if result.status == "ok" and (
@@ -1815,7 +1789,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
         pins: dict,
         targeted: bool,
         no_proxy: bool,
-        dependencies: PluginDependencyIndex,
     ) -> int:
         """Resolve markets before scheduling repository fallbacks in the same session."""
         repository_checks = []
@@ -1829,7 +1802,6 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
                     registries.get(lookup.registry_url),
                     pins,
                     targeted,
-                    dependencies,
                 )
                 if binding:
                     repository_checks.append(
@@ -1847,7 +1819,7 @@ class PluginUpdateManager(MaintenanceActions, PageSettings, PageOperations, Star
             del registries
             if repository_checks:
                 await self._check_repositories(
-                    session, repository_checks, result, pins, targeted, dependencies
+                    session, repository_checks, result, pins, targeted
                 )
             return count
 

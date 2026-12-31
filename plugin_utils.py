@@ -405,8 +405,6 @@ def parse_plugin_metadata(value: object) -> dict[str, Any]:
     return {
         "name": name,
         "version": version,
-        # Unlike a market listing this is the actual manifest for the commit.
-        "dependencies": data.get("dependencies", {}),
         **optional_fields,
     }
 
@@ -543,26 +541,43 @@ def _resolve_candidates(
 
 def find_market_entry(local_plugin: dict[str, Any], index: MarketIndex) -> MarketMatch:
     source = local_plugin.get("install_source") or {}
-    repo = normalize_repo(source.get("repo") or local_plugin.get("repo"))
+    repo_url = source.get("repo") or local_plugin.get("repo")
+    repo = normalize_repo(repo_url)
     saved_id = str(source.get("market_plugin_id") or "").strip()
     if index.strict:
         name = str(local_plugin.get("name") or "").strip().lower()
         local_id = plugin_identity(local_plugin.get("author"), name)
-        identity = saved_id.lower()
-        if not identity or identity == name:
-            identity = local_id
-        if (
-            identity in index.conflicts
-            or (local_id and identity != local_id)
-            or (identity and identity.partition("/")[2] != name)
+        saved = saved_id.lower()
+        identity = local_id or (saved if saved != name else "")
+        if identity in index.conflicts or (
+            identity and identity.partition("/")[2] != name
         ):
             return MarketMatch(status="source_conflict")
+        # Older clients stored the GitHub owner/repo instead of author/name.
+        # Resolve that alias against the recorded repository, never a homonym.
+        if saved and saved not in (name, identity):
+            if (
+                saved in index.by_id
+                or saved in index.conflicts
+                or not repo
+                or (normalize_repo(f"https://github.com/{saved}") != repo)
+            ):
+                return MarketMatch(status="source_conflict")
         candidates = index.by_id.get(identity)
         if not candidates:
             return MarketMatch(status="not_found")
         entry = candidates[0]
         if repo and normalize_repo(entry.get("repo")) != repo:
-            return MarketMatch(status="source_conflict")
+            # A publisher may rename the repository without changing the plugin ID.
+            previous = parse_github_repo_ref(repo_url)
+            current = parse_github_repo_ref(entry.get("repo"))
+            if not (
+                local_id
+                and previous
+                and current
+                and previous[0].lower() == current[0].lower()
+            ):
+                return MarketMatch(status="source_conflict")
         return MarketMatch(
             status="matched",
             entry=entry,
